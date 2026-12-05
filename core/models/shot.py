@@ -1,3 +1,5 @@
+from fractions import Fraction
+import math
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -6,11 +8,65 @@ from core.models.resolution import format_resolution, parse_resolution
 from core.timecode import format_shot_id, normalize_shot_id, split_shot_id, timecode_to_frame
 
 
+def parse_fps_value(raw: Any) -> float:
+    """
+    Parse a frame rate from float/int, numeric string ('23.976', '29.97 fps (NTSC)'),
+    or rational string ('24000/1001'). Returns 0.0 for blank, default, or invalid values.
+    """
+    if raw is None or isinstance(raw, bool):
+        return 0.0
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        return round(val, 3) if math.isfinite(val) and val > 0.0 else 0.0
+
+    txt = str(raw).strip()
+    if not txt:
+        return 0.0
+    low = txt.lower()
+    if low in ("default", "project default", "inherit", "none", "-", "—") or low.startswith("project default"):
+        return 0.0
+
+    # Rational string e.g. '24000/1001' or '30/1'
+    if "/" in txt:
+        m_frac = re.search(r"(-?\d+(?:\.\d+)?)\s*/\s*(-?\d+(?:\.\d+)?)", txt)
+        if m_frac:
+            try:
+                num = float(m_frac.group(1))
+                den = float(m_frac.group(2))
+                if den <= 0.0 or num <= 0.0:
+                    return 0.0
+                val = num / den
+                return round(val, 3) if math.isfinite(val) and val > 0.0 else 0.0
+            except (ValueError, ZeroDivisionError):
+                return 0.0
+        try:
+            frac = Fraction(txt)
+            val = float(frac)
+            return round(val, 3) if math.isfinite(val) and val > 0.0 else 0.0
+        except (ValueError, ZeroDivisionError):
+            return 0.0
+
+    m = re.search(r"(-?\d+(?:\.\d+)?)", txt)
+    if m:
+        try:
+            val = float(m.group(1))
+            return round(val, 3) if math.isfinite(val) and val > 0.0 else 0.0
+        except ValueError:
+            return 0.0
+    return 0.0
+
+
+def format_fps_value(fps: Any) -> str:
+    """Format a positive FPS float cleanly (e.g. '24', '23.976', '59.94'), or '' when <= 0."""
+    val = parse_fps_value(fps)
+    return f"{val:g}" if val > 0.0 else ""
+
+
 class Shot:
     """Represents a VFX shot belonging to a Sequence inside a Project."""
 
     EXCEL_HEADERS = [
-        "Shot ID", "Clip Name", "Thumbnails", "Duration", "Handles",
+        "Shot ID", "Clip Name", "Thumbnails", "Duration", "FPS", "Handles",
         "Start TC", "End TC", "Status", "Assign", "Notes",
     ]
 
@@ -18,6 +74,7 @@ class Shot:
         self,
         shot_id: str = "",
         name: str = "",
+        timeline: str = "",
         thumb: str = "",
         dur: str = "",
         start: str = "",
@@ -46,6 +103,7 @@ class Shot:
         if shot:
             self.shot = shot
         self.name = name
+        self.timeline = str(timeline or "").strip()
         self.thumb = thumb
         self.duration = str(duration or dur) if (duration or dur) is not None else ""
         self.start_tc = str(start_tc or start or "")
@@ -57,10 +115,7 @@ class Shot:
         self.start_frame = int(start_frame) if start_frame else DEFAULT_START_FRAME
         self.comp_version = comp_version or ""
         self.resolution: Optional[Tuple[float, float]] = parse_resolution(resolution)
-        try:
-            self.fps = float(fps) if fps else 0.0
-        except (TypeError, ValueError):
-            self.fps = 0.0
+        self.fps = parse_fps_value(fps)
         self.custom_fields: Dict[str, str] = {
             str(k): str(v) for k, v in (custom_fields or {}).items() if str(k).strip()
         }
@@ -104,8 +159,9 @@ class Shot:
             except Exception:
                 pass
         if self.start_tc and self.end_tc:
-            f_start = timecode_to_frame(self.start_tc, 24.0)
-            f_end = timecode_to_frame(self.end_tc, 24.0)
+            tc_fps = self.fps if self.fps > 0 else 24.0
+            f_start = timecode_to_frame(self.start_tc, tc_fps)
+            f_end = timecode_to_frame(self.end_tc, tc_fps)
             if f_end > f_start:
                 return f_end - f_start
         return 0
@@ -130,6 +186,10 @@ class Shot:
             return self.assign or default
         if low == "resolution":
             return self.resolution_str or default
+        if low in ("fps", "frame_rate", "frame rate"):
+            return format_fps_value(self.fps) or default
+        if low == "timeline":
+            return self.timeline or default
         if name in self.custom_fields:
             return self.custom_fields[name]
         if hasattr(self, name) and not name.startswith("_"):
@@ -151,13 +211,17 @@ class Shot:
         if low == "resolution":
             self.resolution = parse_resolution(value)
             return
+        if low in ("fps", "frame_rate", "frame rate"):
+            self.fps = parse_fps_value(value)
+            return
+        if low == "timeline":
+            self.timeline = str(value or "").strip()
+            return
         intrinsic_str = {"name", "thumb", "duration", "start_tc", "end_tc", "notes", "handles", "comp_version"}
         if name in intrinsic_str:
             setattr(self, name, str(value or "").strip())
         elif name == "start_frame":
             self.start_frame = int(value) if value else DEFAULT_START_FRAME
-        elif name == "fps":
-            self.fps = float(value) if value else 0.0
         else:
             val_str = str(value or "").strip()
             if val_str:
@@ -184,7 +248,8 @@ class Shot:
         if search_text:
             q = search_text.lower().strip()
             custom_vals = " ".join(str(v) for v in self.custom_fields.values())
-            haystack = f"{self.shot_id} {self.name} {self.status} {self.assign} {self.notes} {custom_vals}".lower()
+            fps_tok = f"{self.fps:g}fps {self.fps:g}" if self.fps > 0 else ""
+            haystack = f"{self.shot_id} {self.name} {self.timeline} {self.status} {self.assign} {self.notes} {fps_tok} {custom_vals}".lower()
             if q not in haystack:
                 return False
         return True
@@ -207,6 +272,7 @@ class Shot:
         return {
             "shot_id": self.shot_id,
             "name": self.name,
+            "timeline": self.timeline,
             "thumb": self.thumb,
             "duration": self.duration,
             "start_tc": self.start_tc,
@@ -226,9 +292,16 @@ class Shot:
     def from_dict(cls, d: Dict[str, Any]) -> "Shot":
         raw_cf = d.get("custom_fields")
         custom_fields = dict(raw_cf) if isinstance(raw_cf, dict) else {}
+        fps_val = parse_fps_value(d.get("fps") if d.get("fps") is not None else d.get("FPS"))
+        for cf_key in list(custom_fields.keys()):
+            if str(cf_key).strip().lower() == "fps":
+                legacy_fps = parse_fps_value(custom_fields.pop(cf_key))
+                if fps_val <= 0.0 and legacy_fps > 0.0:
+                    fps_val = legacy_fps
         return cls(
             shot_id=d.get("shot_id") or d.get("Shot ID") or "",
             name=d.get("name") or d.get("Clip Name") or "",
+            timeline=str(d.get("timeline") or d.get("Timeline") or "").strip(),
             thumb=d.get("thumb") or d.get("Thumbnails") or "",
             dur=d.get("duration") or d.get("Duration") or "",
             start=d.get("start_tc") or d.get("Start TC") or "",
@@ -240,7 +313,7 @@ class Shot:
             start_frame=int(d.get("start_frame") or DEFAULT_START_FRAME),
             comp_version=str(d.get("comp_version") or ""),
             resolution=d.get("resolution") if d.get("resolution") is not None else d.get("Resolution"),
-            fps=float(d.get("fps") or d.get("FPS") or 0.0),
+            fps=fps_val,
             custom_fields=custom_fields,
         )
 

@@ -8,6 +8,7 @@ from core.models.property import (
     PropertyType,
     ShotProperty,
     default_artist_property,
+    default_fps_property,
     default_status_property,
     pick_palette_color,
     slugify_property_key,
@@ -19,7 +20,7 @@ from core.models.resolution import (
     parse_resolution,
 )
 from core.models.sequence import Sequence
-from core.models.shot import Shot
+from core.models.shot import Shot, format_fps_value, parse_fps_value
 
 __all__ = [
     "Artist",
@@ -35,10 +36,13 @@ __all__ = [
     "ShotProperty",
     "default_artist_color",
     "default_artist_property",
+    "default_fps_property",
     "default_resolution_presets",
     "default_status_property",
+    "format_fps_value",
     "format_resolution",
     "make_media_key",
+    "parse_fps_value",
     "parse_resolution",
     "pick_palette_color",
     "slugify_property_key",

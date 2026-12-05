@@ -3,9 +3,10 @@
 import os
 from typing import List, Optional
 
-from qtpy.QtCore import Qt
+from qtpy.QtCore import Qt, QTimer
 from qtpy.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
@@ -20,6 +21,7 @@ from qtpy.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QSpinBox,
     QTableWidget,
@@ -28,7 +30,14 @@ from qtpy.QtWidgets import (
     QWidget,
 )
 
-from config import DEFAULT_EXPORT_FOLDER, PIPELINE_OCIO_DIR, get_ocio_config, open_path_in_os
+from config import (
+    DEFAULT_EXPORT_FOLDER,
+    PIPELINE_OCIO_DIR,
+    PIPELINE_ROOT,
+    get_ocio_config,
+    open_path_in_os,
+)
+from core.io.google_sheets import GoogleSheetSyncClient
 from core.models import (
     Artist,
     Project,
@@ -53,8 +62,8 @@ class ProjectSettingsDialog(SidebarSettingsDialog):
             parent=parent,
             title=f"Project Settings — {project.name}",
             save_label="Save Project Settings",
-            width=860,
-            height=560,
+            width=880,
+            height=620,
         )
         self.project = project
         # Working copies so Cancel never mutates live project state
@@ -96,7 +105,7 @@ class ProjectSettingsDialog(SidebarSettingsDialog):
     def _build_general_page(self) -> None:
         _, lay = self.add_page(
             "General",
-            "Core project identity, frame rate, and default delivery resolution.",
+            "Core project identity, export folder, and default delivery resolution.",
         )
 
         grid = QGridLayout()
@@ -124,21 +133,17 @@ class ProjectSettingsDialog(SidebarSettingsDialog):
         open_exp_btn.clicked.connect(self._on_open_exports_folder)
         grid.addWidget(open_exp_btn, 2, 2)
 
-        grid.addWidget(QLabel("FPS:"), 3, 0)
-        self.fps_combo = FpsComboBox(fps=float(self.project.fps or 24.0))
-        grid.addWidget(self.fps_combo, 3, 1, 1, 2)
-
-        grid.addWidget(QLabel("Resolution:"), 4, 0)
+        grid.addWidget(QLabel("Resolution:"), 3, 0)
         self.res_picker = ResolutionPickerWidget(
             presets=self._res_presets,
             resolution=self.project.resolution,
         )
-        grid.addWidget(self.res_picker, 4, 1, 1, 2)
+        grid.addWidget(self.res_picker, 3, 1, 1, 2)
 
-        grid.addWidget(QLabel("OCIO Config:"), 5, 0)
+        grid.addWidget(QLabel("OCIO Config:"), 4, 0)
         self.ocio_edit = QLineEdit(self.project.ocio_config or "")
         self.ocio_edit.setPlaceholderText("Blank = use pipeline default (ACES 1.3 Studio)")
-        grid.addWidget(self.ocio_edit, 5, 1)
+        grid.addWidget(self.ocio_edit, 4, 1)
         ocio_btns = QHBoxLayout()
         ocio_btns.setSpacing(4)
         browse_ocio_btn = QPushButton("Browse...")
@@ -147,13 +152,13 @@ class ProjectSettingsDialog(SidebarSettingsDialog):
         clear_ocio_btn = QPushButton("Reset")
         clear_ocio_btn.clicked.connect(lambda: self.ocio_edit.clear())
         ocio_btns.addWidget(clear_ocio_btn)
-        grid.addLayout(ocio_btns, 5, 2)
+        grid.addLayout(ocio_btns, 4, 2)
 
         eff_ocio = get_ocio_config(self.project.ocio_config)
         ocio_hint = QLabel(f"Active: {os.path.basename(eff_ocio) if eff_ocio else 'None'}")
         ocio_hint.setToolTip(eff_ocio or "")
         ocio_hint.setStyleSheet("color: #9B9A97; font-size: 11px;")
-        grid.addWidget(ocio_hint, 6, 1, 1, 2)
+        grid.addWidget(ocio_hint, 5, 1, 1, 2)
 
         lay.addLayout(grid)
 
@@ -259,8 +264,14 @@ class ProjectSettingsDialog(SidebarSettingsDialog):
     def _on_open_exports_folder(self) -> None:
         folder = (self.export_folder_edit.text().strip() or DEFAULT_EXPORT_FOLDER)
         exp_dir = folder if os.path.isabs(folder) else os.path.join(self.project.vfx_root, folder)
-        os.makedirs(exp_dir, exist_ok=True)
-        open_path_in_os(exp_dir)
+        if os.path.isdir(exp_dir):
+            open_path_in_os(exp_dir)
+        else:
+            QMessageBox.information(
+                self,
+                "Folder Not Created Yet",
+                f"Export folder does not exist yet:\n{exp_dir}\n\nIt will be created automatically when you export.",
+            )
 
     def _on_browse_ocio_config(self) -> None:
         start = self.ocio_edit.text().strip() or PIPELINE_OCIO_DIR
@@ -279,25 +290,34 @@ class ProjectSettingsDialog(SidebarSettingsDialog):
     def _build_defaults_page(self) -> None:
         _, lay = self.add_page(
             "Shot Defaults",
-            "Default frame range and handles applied when creating new shots in this project.",
+            "Default frame rate, frame range, and handles inherited by shots unless overridden per-shot.",
         )
 
         grid = QGridLayout()
         grid.setHorizontalSpacing(10)
         grid.setVerticalSpacing(10)
 
-        grid.addWidget(QLabel("Default Start Frame:"), 0, 0)
+        grid.addWidget(QLabel("Default FPS:"), 0, 0)
+        self.fps_combo = FpsComboBox(fps=float(self.project.fps or 24.0))
+        grid.addWidget(self.fps_combo, 0, 1)
+
+        fps_hint = QLabel("Inherited by shots with no per-shot FPS override. Edit per-shot FPS in Shot Explorer or Shot Properties.")
+        fps_hint.setStyleSheet("color: #9B9A97; font-size: 11px;")
+        fps_hint.setWordWrap(True)
+        grid.addWidget(fps_hint, 1, 1)
+
+        grid.addWidget(QLabel("Default Start Frame:"), 2, 0)
         self.start_frame_spin = QSpinBox()
         self.start_frame_spin.setRange(0, 999999)
         self.start_frame_spin.setValue(int(self.project.default_start_frame))
-        grid.addWidget(self.start_frame_spin, 0, 1)
+        grid.addWidget(self.start_frame_spin, 2, 1)
 
-        grid.addWidget(QLabel("Default Handles:"), 1, 0)
+        grid.addWidget(QLabel("Default Handles:"), 3, 0)
         self.handles_spin = QSpinBox()
         self.handles_spin.setRange(0, 200)
         self.handles_spin.setSuffix("f")
         self.handles_spin.setValue(int(self.project.default_handles))
-        grid.addWidget(self.handles_spin, 1, 1)
+        grid.addWidget(self.handles_spin, 3, 1)
 
         lay.addLayout(grid)
         lay.addStretch()
@@ -395,6 +415,22 @@ class ProjectSettingsDialog(SidebarSettingsDialog):
         ph_lay.addWidget(go_art_btn)
         insp_lay.addWidget(self.people_hint_row)
 
+        # FPS info shortcut
+        self.fps_hint_row = QWidget()
+        fh_lay = QHBoxLayout(self.fps_hint_row)
+        fh_lay.setContentsMargins(0, 2, 0, 2)
+        fh_lbl = QLabel(
+            "Frame rate values use common film/broadcast presets or custom floats; "
+            "unset shots inherit the project Default FPS."
+        )
+        fh_lbl.setStyleSheet("color: #9B9A97; font-size: 11px;")
+        fh_lbl.setWordWrap(True)
+        fh_lay.addWidget(fh_lbl, 1)
+        go_def_btn = QPushButton("Edit Shot Defaults →")
+        go_def_btn.clicked.connect(lambda: self.select_page("Shot Defaults"))
+        fh_lay.addWidget(go_def_btn)
+        insp_lay.addWidget(self.fps_hint_row)
+
         # Options & Colors editor (for status / select / multi_select)
         self.options_section = QWidget()
         opt_lay = QVBoxLayout(self.options_section)
@@ -465,9 +501,15 @@ class ProjectSettingsDialog(SidebarSettingsDialog):
         self.prop_name_edit.setText(prop.name)
         self.prop_name_edit.setEnabled(not prop.builtin)
 
+        self.prop_type_combo.blockSignals(True)
+        self.prop_type_combo.clear()
+        allowed_types = PropertyType.ALL if prop.builtin else PropertyType.CUSTOM_TYPES
+        for pt in allowed_types:
+            self.prop_type_combo.addItem(PropertyType.label(pt), pt)
         t_idx = self.prop_type_combo.findData(prop.prop_type)
         if t_idx >= 0:
             self.prop_type_combo.setCurrentIndex(t_idx)
+        self.prop_type_combo.blockSignals(False)
         self.prop_type_combo.setEnabled(not prop.builtin)
 
         self.prop_show_table_chk.setChecked(prop.show_in_table)
@@ -475,9 +517,11 @@ class ProjectSettingsDialog(SidebarSettingsDialog):
         self.rm_prop_btn.setEnabled(not prop.builtin)
 
         is_people = prop.prop_type == PropertyType.PEOPLE
+        is_fps = prop.prop_type == PropertyType.FPS
         is_opt_based = prop.prop_type in PropertyType.OPTION_BASED
         self.prop_multi_chk.setVisible(is_people)
         self.people_hint_row.setVisible(is_people)
+        self.fps_hint_row.setVisible(is_fps)
         self.options_section.setVisible(is_opt_based)
 
         if is_opt_based:
@@ -534,9 +578,11 @@ class ProjectSettingsDialog(SidebarSettingsDialog):
         if item:
             item.setText(self._format_prop_list_label(prop))
         is_people = prop.prop_type == PropertyType.PEOPLE
+        is_fps = prop.prop_type == PropertyType.FPS
         is_opt_based = prop.prop_type in PropertyType.OPTION_BASED
         self.prop_multi_chk.setVisible(is_people)
         self.people_hint_row.setVisible(is_people)
+        self.fps_hint_row.setVisible(is_fps)
         self.options_section.setVisible(is_opt_based)
         if is_opt_based:
             self._populate_options_table(prop)
@@ -713,6 +759,20 @@ class ProjectSettingsDialog(SidebarSettingsDialog):
     # ------------------------------------------------------------------
     # Page 5: Cloud Sync
     # ------------------------------------------------------------------
+    @staticmethod
+    def _google_apps_script_path() -> str:
+        return os.path.join(PIPELINE_ROOT, "core", "google_apps_script.js")
+
+    def _load_google_apps_script(self) -> str:
+        script_path = self._google_apps_script_path()
+        if not os.path.isfile(script_path):
+            return ""
+        try:
+            with open(script_path, "r", encoding="utf-8") as f:
+                return f.read()
+        except Exception as exc:
+            return f"// Failed to read {script_path}: {exc}"
+
     def _build_cloud_sync_page(self) -> None:
         _, lay = self.add_page(
             "Cloud Sync",
@@ -721,20 +781,157 @@ class ProjectSettingsDialog(SidebarSettingsDialog):
 
         grid = QGridLayout()
         grid.setHorizontalSpacing(10)
-        grid.setVerticalSpacing(10)
+        grid.setVerticalSpacing(8)
 
         grid.addWidget(QLabel("Google Sheet Webhook:"), 0, 0)
         self.gsheet_edit = QLineEdit(self.project.google_sheet_url or "")
         self.gsheet_edit.setPlaceholderText("https://script.google.com/macros/s/.../exec")
         grid.addWidget(self.gsheet_edit, 0, 1)
 
+        self.test_gsheet_btn = QPushButton("Test Connection")
+        self.test_gsheet_btn.setToolTip("Verify connectivity to the deployed Google Apps Script Web App URL")
+        self.test_gsheet_btn.clicked.connect(self._on_test_gsheet_connection)
+        grid.addWidget(self.test_gsheet_btn, 0, 2)
+
         grid.addWidget(QLabel("Last Synced:"), 1, 0)
+        status_row = QHBoxLayout()
+        status_row.setContentsMargins(0, 0, 0, 0)
+        status_row.setSpacing(12)
+
         sync_lbl = QLabel(self.project.last_sync_time or "Never")
         sync_lbl.setStyleSheet("color: #9B9A97;")
-        grid.addWidget(sync_lbl, 1, 1)
+        status_row.addWidget(sync_lbl)
 
+        self.gsheet_status_lbl = QLabel("")
+        self.gsheet_status_lbl.setStyleSheet("color: #9B9A97; font-size: 11px;")
+        self.gsheet_status_lbl.setWordWrap(True)
+        status_row.addWidget(self.gsheet_status_lbl, 1)
+
+        grid.addLayout(status_row, 1, 1, 1, 2)
         lay.addLayout(grid)
-        lay.addStretch()
+
+        # Setup Instructions card
+        instr_card = QFrame()
+        instr_card.setObjectName("card_frame")
+        instr_lay = QVBoxLayout(instr_card)
+        instr_lay.setContentsMargins(12, 8, 12, 10)
+        instr_lay.setSpacing(6)
+
+        instr_title = QLabel("Setup Instructions")
+        instr_title.setStyleSheet("color: #E3E2E0; font-weight: 600;")
+        instr_lay.addWidget(instr_title)
+
+        instr_html = (
+            "<ol style='margin: 0px 0px 0px 18px; padding: 0px; color: #C8C7C4; font-size: 11px; line-height: 1.4;'>"
+            "<li style='margin-bottom: 3px;'>Open your Google Sheet and go to <b>Extensions &gt; Apps Script</b>.</li>"
+            "<li style='margin-bottom: 3px;'>Delete any default code, click <b>Copy Script</b> below, paste it into the editor, and click <b>Save</b>.</li>"
+            "<li style='margin-bottom: 3px;'>Select <code>authorizeGoogleDrive</code> in the top function dropdown and click <b>Run</b> "
+            "(<i>Review permissions &rarr; Advanced &rarr; Go to ... &rarr; Allow</i>) to enable Google Drive thumbnail uploads.</li>"
+            "<li style='margin-bottom: 3px;'>Click <b>Deploy &gt; New deployment</b> "
+            "(or <b>Deploy &gt; Manage deployments &gt; Edit &gt; New version</b> when updating) and choose type <b>Web app</b>.</li>"
+            "<li style='margin-bottom: 3px;'>Set <b>Execute as:</b> <code>Me</code> and <b>Who has access:</b> <code>Anyone</code>, then click <b>Deploy</b>.</li>"
+            "<li>Copy the <b>Web app URL</b> (ends in <code>/exec</code>), paste it into <b>Google Sheet Webhook</b> above, and click <b>Save Project Settings</b>.</li>"
+            "</ol>"
+        )
+        instr_lbl = QLabel(instr_html)
+        instr_lbl.setTextFormat(Qt.RichText)
+        instr_lbl.setWordWrap(True)
+        instr_lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        instr_lay.addWidget(instr_lbl)
+        lay.addWidget(instr_card)
+
+        # Apps Script Code Viewer
+        script_path = self._google_apps_script_path()
+        script_code = self._load_google_apps_script()
+
+        code_hdr = QHBoxLayout()
+        code_hdr.setSpacing(6)
+        code_lbl = QLabel("Apps Script Code (google_apps_script.js)")
+        code_lbl.setStyleSheet("color: #9B9A97; font-weight: 600;")
+        code_hdr.addWidget(code_lbl)
+        code_hdr.addStretch()
+
+        open_script_btn = QPushButton("Open File")
+        open_script_btn.setToolTip(script_path)
+        open_script_btn.setEnabled(os.path.isfile(script_path))
+        open_script_btn.clicked.connect(lambda: open_path_in_os(script_path))
+        code_hdr.addWidget(open_script_btn)
+
+        self.copy_script_btn = QPushButton("Copy Script")
+        self.copy_script_btn.setObjectName("accent_btn")
+        self.copy_script_btn.setEnabled(bool(script_code))
+        self.copy_script_btn.clicked.connect(self._on_copy_google_apps_script)
+        code_hdr.addWidget(self.copy_script_btn)
+        lay.addLayout(code_hdr)
+
+        self.gsheet_code_view = QPlainTextEdit()
+        self.gsheet_code_view.setReadOnly(True)
+        self.gsheet_code_view.setLineWrapMode(QPlainTextEdit.NoWrap)
+        self.gsheet_code_view.setMinimumHeight(130)
+        self.gsheet_code_view.setStyleSheet(
+            "QPlainTextEdit {"
+            "  background-color: #161616;"
+            "  color: #D4D4D4;"
+            "  border: 1px solid #2F2F2F;"
+            "  border-radius: 5px;"
+            "  padding: 6px 8px;"
+            "  font-family: 'Consolas', 'SF Mono', 'Menlo', 'Monaco', monospace;"
+            "  font-size: 11px;"
+            "}"
+        )
+        self.gsheet_code_view.setPlainText(
+            script_code or f"// Script file not found:\n// {script_path}"
+        )
+        lay.addWidget(self.gsheet_code_view, 1)
+
+    def _on_copy_google_apps_script(self) -> None:
+        code = self.gsheet_code_view.toPlainText()
+        if not code:
+            return
+        clipboard = QApplication.clipboard()
+        if clipboard is not None:
+            clipboard.setText(code)
+        self.copy_script_btn.setText("Copied!")
+        QTimer.singleShot(1800, self._reset_copy_script_btn)
+
+    def _reset_copy_script_btn(self) -> None:
+        try:
+            self.copy_script_btn.setText("Copy Script")
+        except RuntimeError:
+            pass
+
+    def _on_test_gsheet_connection(self) -> None:
+        url = self.gsheet_edit.text().strip()
+        client = GoogleSheetSyncClient(url)
+        if not client.is_configured():
+            self.gsheet_status_lbl.setStyleSheet("color: #E06C75; font-size: 11px;")
+            self.gsheet_status_lbl.setText("Enter a valid https://.../exec webhook URL first.")
+            self.gsheet_status_lbl.setToolTip("")
+            return
+
+        self.test_gsheet_btn.setEnabled(False)
+        self.gsheet_status_lbl.setStyleSheet("color: #9B9A97; font-size: 11px;")
+        self.gsheet_status_lbl.setText("Testing connection...")
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        QApplication.processEvents()
+        try:
+            ok, msg, meta = client.get_remote_meta()
+        finally:
+            QApplication.restoreOverrideCursor()
+            self.test_gsheet_btn.setEnabled(True)
+
+        if ok:
+            remote_proj = (meta.get("project") or "").strip()
+            total_shots = meta.get("total_shots", 0)
+            detail = f"{remote_proj} ({total_shots} shots)" if remote_proj else f"Sheet ready ({total_shots} shots)"
+            self.gsheet_status_lbl.setStyleSheet("color: #4DAB9A; font-size: 11px;")
+            self.gsheet_status_lbl.setText(f"Connected — {detail}")
+            self.gsheet_status_lbl.setToolTip(msg)
+        else:
+            short_msg = msg if len(msg) <= 90 else msg[:87] + "..."
+            self.gsheet_status_lbl.setStyleSheet("color: #E06C75; font-size: 11px;")
+            self.gsheet_status_lbl.setText(short_msg)
+            self.gsheet_status_lbl.setToolTip(msg)
 
     # ------------------------------------------------------------------
     # Persistence
@@ -757,8 +954,6 @@ class ProjectSettingsDialog(SidebarSettingsDialog):
         self.project.export_folder = (self.export_folder_edit.text().strip() or DEFAULT_EXPORT_FOLDER)
         ocio_val = self.ocio_edit.text().strip()
         self.project.ocio_config = os.path.normpath(ocio_val) if ocio_val else ""
-        if self.project.exports_dir:
-            os.makedirs(self.project.exports_dir, exist_ok=True)
 
         # Clean & persist Shot Properties (preserve order & deduplicate empty option names)
         cleaned_props: List[ShotProperty] = []

@@ -4,7 +4,7 @@ from datetime import datetime
 from typing import Dict, List, Optional, Tuple
 
 from config import DEFAULT_HANDLES
-from core.models import Project, Shot, ShotProperty
+from core.models import Project, Shot, ShotProperty, format_fps_value, parse_fps_value
 from core.timecode import get_png_dimensions
 
 
@@ -79,6 +79,7 @@ def load_shots_from_excel(file_path: str) -> List[Shot]:
                     assign=get_cell(r, "Assign"),
                     notes=get_cell(r, "Notes"),
                     handles=get_cell(r, "Handles", str(DEFAULT_HANDLES)),
+                    fps=parse_fps_value(get_cell(r, "FPS")),
                     custom_fields=custom_fields,
                 )
             )
@@ -92,9 +93,9 @@ def load_shots_from_excel(file_path: str) -> List[Shot]:
 def merge_shots_from_excel(project: Project, file_path: str) -> Tuple[int, int, int]:
     """
     Loads shots from an Excel (.xlsx) file and merges them into `project` by Shot ID.
-    - Matching shots: updates Excel-backed fields (name, duration, handles, start_tc,
+    - Matching shots: updates Excel-backed fields (name, duration, fps, handles, start_tc,
       end_tc, status, assign, notes, custom_fields) while preserving internal metadata
-      (thumb, fps, resolution, start_frame, comp_version).
+      (thumb, resolution, start_frame, comp_version).
     - New shots: added to `project`.
     - Unlisted shots in `project`: preserved untouched.
     Returns (total_loaded, updated_count, added_count).
@@ -124,6 +125,9 @@ def merge_shots_from_excel(project: Project, file_path: str) -> Tuple[int, int, 
                 existing.duration = incoming.duration
             if incoming.handles:
                 existing.handles = incoming.handles
+            if incoming.fps > 0.0:
+                if existing.fps > 0.0 or abs(incoming.fps - float(project.fps or 24.0)) > 1e-3:
+                    existing.fps = incoming.fps
             if incoming.start_tc:
                 existing.start_tc = incoming.start_tc
             if incoming.end_tc:
@@ -136,6 +140,8 @@ def merge_shots_from_excel(project: Project, file_path: str) -> Tuple[int, int, 
                 existing.custom_fields[cf_k] = cf_v
             updated_count += 1
         else:
+            if incoming.fps > 0.0 and abs(incoming.fps - float(project.fps or 24.0)) <= 1e-3:
+                incoming.fps = 0.0
             project.add_shot(incoming)
             added_count += 1
 
@@ -150,6 +156,7 @@ def save_shots_to_excel(
     last_modified: Optional[str] = None,
     custom_field_names: Optional[List[str]] = None,
     status_colors: Optional[Dict[str, str]] = None,
+    default_fps: float = 0.0,
 ) -> bool:
     """
     Creates or updates an Excel (.xlsx) shot breakdown with KPI summary rows (1-3)
@@ -175,7 +182,6 @@ def save_shots_to_excel(
                 with open(self.ref, "rb") as f:
                     return f.read()
 
-        os.makedirs(os.path.dirname(file_path), exist_ok=True)
         wb = openpyxl.Workbook()
         ws = wb.active
         ws.title = "VFX Shots"
@@ -191,13 +197,18 @@ def save_shots_to_excel(
         count_omit = sum(1 for s in shots if "omit" in (s.status or "").lower())
         count_pending = max(0, count_total - (count_approved + count_wip + count_review + count_omit))
 
+        builtin_lower = {h.lower() for h in Shot.EXCEL_HEADERS}
         if custom_field_names is not None:
-            extra_cols: List[str] = [str(c).strip() for c in custom_field_names if str(c).strip()]
+            extra_cols: List[str] = [
+                str(c).strip()
+                for c in custom_field_names
+                if str(c).strip() and str(c).strip().lower() not in builtin_lower
+            ]
         else:
             extra_cols = []
             for s in shots:
                 for k in s.custom_fields.keys():
-                    if k not in extra_cols:
+                    if k not in extra_cols and str(k).strip().lower() not in builtin_lower:
                         extra_cols.append(k)
 
         headers = list(Shot.EXCEL_HEADERS) + extra_cols
@@ -247,6 +258,10 @@ def save_shots_to_excel(
 
         ws.freeze_panes = "A6"
 
+        status_col_idx = headers.index("Status") + 1 if "Status" in headers else 8
+        thumb_col_idx = headers.index("Thumbnails") + 1 if "Thumbnails" in headers else 3
+        thumb_col_letter = openpyxl.utils.get_column_letter(thumb_col_idx)
+
         for row_idx, shot in enumerate(shots, start=6):
             thumb_file = shot.thumb if (shot.thumb and os.path.isfile(shot.thumb)) else ""
             if not thumb_file and thumb_dir and shot.shot_id:
@@ -255,11 +270,13 @@ def save_shots_to_excel(
                     thumb_file = candidate
                     shot.thumb = candidate
 
+            eff_fps_str = format_fps_value(shot.fps if shot.fps > 0 else default_fps)
             row_vals = [
                 shot.shot_id,
                 shot.name,
                 "",
                 shot.duration,
+                eff_fps_str,
                 shot.handles,
                 shot.start_tc,
                 shot.end_tc,
@@ -273,7 +290,7 @@ def save_shots_to_excel(
                 c.alignment = Alignment(vertical="center")
 
             st_lower = (shot.status or "").lower()
-            st_cell = ws.cell(row=row_idx, column=8)
+            st_cell = ws.cell(row=row_idx, column=status_col_idx)
             custom_hex = ""
             if status_colors:
                 for k, v in status_colors.items():
@@ -310,7 +327,7 @@ def save_shots_to_excel(
                 ws.row_dimensions[row_idx].height = 54
                 try:
                     img = DirectPNGExcelImage(thumb_file, display_w=120)
-                    ws.add_image(img, f"C{row_idx}")
+                    ws.add_image(img, f"{thumb_col_letter}{row_idx}")
                 except Exception as img_err:
                     print(f"Warning: Could not embed thumbnail for {shot.shot_id}: {img_err}")
             else:
@@ -327,6 +344,9 @@ def save_shots_to_excel(
                     max_len = max(max_len, len(val_str))
                 ws.column_dimensions[col_letter].width = min(max_len + 3, 40)
 
+        out_parent = os.path.dirname(os.path.abspath(file_path))
+        if out_parent:
+            os.makedirs(out_parent, exist_ok=True)
         wb.save(file_path)
         return True
     except Exception as e:

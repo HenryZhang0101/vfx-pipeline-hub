@@ -3,9 +3,10 @@ Resolve Hub Window — Lean Notion-Dark DaVinci Resolve Companion for the VFX Pi
 """
 
 import os
-from typing import Any, Dict, List, Optional
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Dict, List, Optional, Tuple
 
-from qtpy.QtCore import Qt
+from qtpy.QtCore import Qt, QTimer
 from qtpy.QtGui import QColor
 from qtpy.QtWidgets import (
     QAbstractItemView,
@@ -47,22 +48,23 @@ from config import (
 from core.io.excel import load_shots_from_excel, save_shots_to_excel
 from core.io.resolve import (
     DEFAULT_MARKER_FIELDS,
+    TimelineCompIndex,
+    build_timeline_map,
     capture_shot_thumbnail_to_vfx,
     ensure_qapp,
-    find_timeline_comp_version,
     get_current_project,
     get_playhead_clip_info,
     get_resolve_fusion,
     get_resolve_specs,
-    get_timeline_by_name,
     get_timeline_fps,
     jump_playhead_to_shot,
+    list_timelines,
     load_resolve_project_binding,
     save_resolve_project_binding,
     sync_shots_vfx_markers,
     update_shot_vfx_marker,
 )
-from core.models import MediaItem, Project, Shot
+from core.models import MediaItem, Project, Shot, parse_fps_value
 from core.storage import ProjectRepository
 from core.timecode import format_shot_id, split_shot_id, timecode_to_frame
 from tools import ToolRegistry
@@ -107,6 +109,7 @@ class ResolveHubWindow(QMainWindow):
         "Start TC",
         "End TC",
         "Duration",
+        "FPS",
         "Handles",
         "Status",
         "Plate",
@@ -131,6 +134,9 @@ class ResolveHubWindow(QMainWindow):
         self.vfx_shot_state: Dict[str, Dict[str, Any]] = {}
         self._pm_win: Optional[ProjectManagerWindow] = None
         self._dcc_win: Optional[DCCLauncherWindow] = None
+        self._columns_sized: bool = False
+        self._cached_tl_options: List[str] = []
+        self._cached_seq_options: List[str] = []
 
         self.global_seq_name = DEFAULT_SEQ_PREFIX
         self.global_shot_num = DEFAULT_SHOT_START
@@ -236,7 +242,7 @@ class ResolveHubWindow(QMainWindow):
         act_exp_comp.triggered.connect(self._on_render_comp_clicked)
         m_res.addAction(act_exp_comp)
 
-        act_load_comps = QAction("Load Comps to Timeline...", self)
+        act_load_comps = QAction("Load Assets to Timeline...", self)
         act_load_comps.triggered.connect(
             lambda: self.open_load_comps_dialog(self._get_scoped_shots(), "All Shots")
         )
@@ -353,9 +359,14 @@ class ResolveHubWindow(QMainWindow):
         self.filter_status_cb.currentIndexChanged.connect(self._on_status_combo_changed)
         filter_bar.addWidget(self.filter_status_cb)
 
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(120)
+        self._search_timer.timeout.connect(self._on_filter_changed)
+
         self.search_edit = QLineEdit()
         self.search_edit.setPlaceholderText("Filter shots...")
-        self.search_edit.textChanged.connect(self._on_filter_changed)
+        self.search_edit.textChanged.connect(self._search_timer.start)
         filter_bar.addWidget(self.search_edit, 1)
 
         clear_btn = QPushButton("Clear")
@@ -366,7 +377,7 @@ class ResolveHubWindow(QMainWindow):
         self.table = QTableWidget()
         self.table.setColumnCount(len(self.HEADERS))
         self.table.setHorizontalHeaderLabels(self.HEADERS)
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
         self.table.horizontalHeader().setStretchLastSection(True)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.ExtendedSelection)
@@ -455,8 +466,11 @@ class ResolveHubWindow(QMainWindow):
         self.render_comp_btn.clicked.connect(self._on_render_comp_clicked)
         render_layout.addWidget(self.render_comp_btn)
 
-        self.load_all_btn = QPushButton("Load Comps to Timeline...")
+        self.load_all_btn = QPushButton("Load Assets to Timeline...")
         self.load_all_btn.setObjectName("success_btn")
+        self.load_all_btn.setToolTip(
+            "Load comps, plates, mattes, previews, or other shot assets onto the Resolve timeline"
+        )
         self.load_all_btn.clicked.connect(
             lambda: self.open_load_comps_dialog(
                 self._get_selected_shots() or self._get_scoped_shots(),
@@ -540,6 +554,9 @@ class ResolveHubWindow(QMainWindow):
         register_recent_project(self.project.vfx_root)
         self.project_bar.select_or_insert(self.project.vfx_root)
         self.setWindowTitle(f"DaVinci Resolve — {self.project.name} ({self.project.vfx_root})")
+        self._columns_sized = False
+        self._cached_tl_options = []
+        self._cached_seq_options = []
         self._sync_status_filter_options()
         self._update_sync_status_label()
         self.refresh_table(scan_vfx=True)
@@ -569,10 +586,9 @@ class ResolveHubWindow(QMainWindow):
                     self.statusBar().showMessage("Saved project.json")
 
     def get_shot_timeline_name(self, shot: Shot) -> str:
-        if not self.project or not shot.seq:
+        if not self.project or not shot:
             return ""
-        seq_obj = self.project.sequences.get(shot.seq)
-        return seq_obj.timeline if seq_obj else ""
+        return self.project.get_shot_timeline(shot)
 
     # =========================================================================
     # VFX SCANNING & TABLE RENDERING
@@ -600,32 +616,101 @@ class ResolveHubWindow(QMainWindow):
         prefix = f"{ident}: " if ident and ident.lower() != DEFAULT_COMP_IDENTIFIER.lower() else ""
         return f"{prefix}{sel_ver} ({', '.join(suffix_parts)})"
 
-    def scan_vfx_for_shots(self):
-        self.vfx_shot_state.clear()
+    def scan_vfx_for_shots(self, shot_ids: Optional[List[str]] = None):
         if not self.project:
+            self.vfx_shot_state.clear()
             return
 
+        if shot_ids is None:
+            self.vfx_shot_state.clear()
+            target_shots = [s for s in self.project.all_shots() if s.seq and s.shot]
+        else:
+            id_set = set(shot_ids)
+            target_shots = [s for s in self.project.all_shots() if s.seq and s.shot and s.shot_id in id_set]
+
+        if not target_shots:
+            return
+
+        # 1. Resolve timeline lookup & comp clip index — queried ONCE per referenced timeline
         r_proj = get_current_project(self.resolve)
         curr_tl = r_proj.GetCurrentTimeline() if r_proj else None
+        tl_map = build_timeline_map(r_proj) if r_proj else {}
+        tl_index_cache: Dict[str, Tuple[float, TimelineCompIndex]] = {}
+
+        def _get_tl_fps_and_index(tl_name: str) -> Tuple[float, Optional[TimelineCompIndex]]:
+            tl_clean = str(tl_name or "").strip()
+            if tl_clean:
+                tl_obj = tl_map.get(tl_clean)
+                if not tl_obj:
+                    return float(self.project.fps or 24.0), None
+                cache_key = tl_clean
+            else:
+                tl_obj = curr_tl
+                if not tl_obj:
+                    return float(self.project.fps or 24.0), None
+                cache_key = (tl_obj.GetName() if hasattr(tl_obj, "GetName") else "") or "__current__"
+            cached = tl_index_cache.get(cache_key)
+            if cached is None:
+                fps_val = get_timeline_fps(tl_obj)
+                comp_idx = TimelineCompIndex(tl_obj)
+                cached = (fps_val, comp_idx)
+                tl_index_cache[cache_key] = cached
+            return cached
+
+        # 2. Disk media & playable assets scan (skip thumbnails) — parallelized for larger projects
+        project = self.project
+        media_by_shot: Dict[str, List[MediaItem]] = {}
+        if len(target_shots) > 4:
+            max_workers = min(8, len(target_shots))
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                futures = [
+                    (
+                        s.shot_id,
+                        pool.submit(
+                            self.repo.scan_all_shot_media,
+                            project,
+                            s.shot_id,
+                            True,
+                            ("media", "assets"),
+                            False,
+                        ),
+                    )
+                    for s in target_shots
+                ]
+                for sid, fut in futures:
+                    try:
+                        media_by_shot[sid] = fut.result()
+                    except Exception:
+                        media_by_shot[sid] = []
+        else:
+            for s in target_shots:
+                media_by_shot[s.shot_id] = self.repo.scan_all_shot_media(
+                    project, s.shot_id, use_cache=True, categories=("media", "assets"), check_thumbs=False
+                )
+
+        # 3. Assemble per-shot VFX state in pure Python (zero Resolve RPCs inside loop)
         comp_json = self.project.comp_versions
         json_dirty = False
 
-        for shot in self.project.all_shots():
-            if not shot.seq or not shot.shot:
-                continue
-            tl = (get_timeline_by_name(r_proj, self.get_shot_timeline_name(shot)) if r_proj else None) or curr_tl
-            fps = get_timeline_fps(tl) if tl else self.project.fps
+        for shot in target_shots:
+            tl_name = self.get_shot_timeline_name(shot)
+            fps, comp_index = _get_tl_fps_and_index(tl_name)
             cut_start_f = timecode_to_frame(shot.start_tc, fps) if shot.start_tc else 0
 
-            all_media: List[MediaItem] = self.repo.scan_all_shot_media(self.project, shot.shot_id)
+            all_media = media_by_shot.get(shot.shot_id, [])
+            playable_assets: Dict[Tuple[str, str], List[MediaItem]] = {}
             renders_by_id: Dict[str, List[MediaItem]] = {}
             for m in all_media:
-                if m.category != "media":
+                if not getattr(m, "is_playable", False):
                     continue
+                cat = (m.category or "media").strip().lower()
                 ident = m.identifier or "plate"
-                renders_by_id.setdefault(ident, []).append(m)
-            for v_list in renders_by_id.values():
-                v_list.sort(key=lambda x: x.version.lower())
+                playable_assets.setdefault((cat, ident), []).append(m)
+                if cat == "media":
+                    renders_by_id.setdefault(ident, []).append(m)
+
+            for v_list in playable_assets.values():
+                v_list.sort(key=lambda x: (x.version_num, x.version.lower()))
 
             comp_renders_by_id = {
                 k: v for k, v in renders_by_id.items() if not k.lower().startswith("plate") and v
@@ -649,7 +734,11 @@ class ResolveHubWindow(QMainWindow):
                 chosen_ident = DEFAULT_COMP_IDENTIFIER
 
             comp_vers: List[MediaItem] = comp_renders_by_id.get(chosen_ident) or []
-            tl_ver, existing_trk = find_timeline_comp_version(tl, cut_start_f, shot.seq, shot.shot)
+            tl_ver, existing_trk = (
+                comp_index.find_comp_version(cut_start_f, shot.seq, shot.shot)
+                if comp_index is not None
+                else ("", -1)
+            )
             latest_comp = comp_vers[-1] if comp_vers else None
             selected_comp = latest_comp
             ver_mode = "latest"
@@ -698,6 +787,7 @@ class ResolveHubWindow(QMainWindow):
                 "identifier": chosen_ident,
                 "versions": comp_vers,
                 "renders_by_id": comp_renders_by_id,
+                "playable_assets": playable_assets,
                 "selected_item": selected_comp,
                 "mode": ver_mode,
                 "existing_trk": existing_trk,
@@ -722,72 +812,103 @@ class ResolveHubWindow(QMainWindow):
         self.filter_status_cb.setCurrentIndex(idx if idx >= 0 else 0)
         self.filter_status_cb.blockSignals(False)
 
-    def refresh_table(self, scan_vfx: bool = True):
+    def refresh_table(self, scan_vfx: bool = True, shot_ids: Optional[List[str]] = None):
         if not self.project:
             self.table.setRowCount(0)
             return
         if scan_vfx:
-            self.scan_vfx_for_shots()
+            self.scan_vfx_for_shots(shot_ids=shot_ids)
 
         all_shots = self.project.all_shots()
         all_timelines = sorted({self.get_shot_timeline_name(s) for s in all_shots if self.get_shot_timeline_name(s)})
         all_seqs = sorted({s.seq for s in all_shots if s.seq})
 
-        cur_tl = self.filter_timeline_cb.currentText()
-        self.filter_timeline_cb.blockSignals(True)
-        self.filter_timeline_cb.clear()
-        self.filter_timeline_cb.addItem("All Timelines")
-        for tl in all_timelines:
-            self.filter_timeline_cb.addItem(tl)
-        idx_tl = self.filter_timeline_cb.findText(cur_tl)
-        self.filter_timeline_cb.setCurrentIndex(idx_tl if idx_tl >= 0 else 0)
-        self.filter_timeline_cb.blockSignals(False)
+        if all_timelines != self._cached_tl_options:
+            self._cached_tl_options = all_timelines
+            cur_tl = self.filter_timeline_cb.currentText()
+            self.filter_timeline_cb.blockSignals(True)
+            self.filter_timeline_cb.clear()
+            self.filter_timeline_cb.addItem("All Timelines")
+            for tl in all_timelines:
+                self.filter_timeline_cb.addItem(tl)
+            idx_tl = self.filter_timeline_cb.findText(cur_tl)
+            self.filter_timeline_cb.setCurrentIndex(idx_tl if idx_tl >= 0 else 0)
+            self.filter_timeline_cb.blockSignals(False)
 
-        cur_seq = self.filter_seq_cb.currentText()
-        self.filter_seq_cb.blockSignals(True)
-        self.filter_seq_cb.clear()
-        self.filter_seq_cb.addItem("All Sequences")
-        for seq in all_seqs:
-            self.filter_seq_cb.addItem(seq)
-        idx_seq = self.filter_seq_cb.findText(cur_seq)
-        self.filter_seq_cb.setCurrentIndex(idx_seq if idx_seq >= 0 else 0)
-        self.filter_seq_cb.blockSignals(False)
+        if all_seqs != self._cached_seq_options:
+            self._cached_seq_options = all_seqs
+            cur_seq = self.filter_seq_cb.currentText()
+            self.filter_seq_cb.blockSignals(True)
+            self.filter_seq_cb.clear()
+            self.filter_seq_cb.addItem("All Sequences")
+            for seq in all_seqs:
+                self.filter_seq_cb.addItem(seq)
+            idx_seq = self.filter_seq_cb.findText(cur_seq)
+            self.filter_seq_cb.setCurrentIndex(idx_seq if idx_seq >= 0 else 0)
+            self.filter_seq_cb.blockSignals(False)
 
-        status_color_map = self.project.get_status_property().color_map()
+        status_qcolors = {
+            st: normalize_qcolor(col_hex)
+            for st, col_hex in self.project.get_status_property().color_map().items()
+            if col_hex
+        }
+        color_ok = QColor("#4DAB9A")
+        color_update = QColor("#FFA344")
+        color_new = QColor("#529CCA")
+
         filtered_shots = self._get_scoped_shots()
-        self.table.setRowCount(len(filtered_shots))
+        fps_col_idx = self.HEADERS.index("FPS")
+        status_col_idx = self.HEADERS.index("Status")
+        comp_col_idx = self.HEADERS.index("Comp Status")
+        proj_fps = float(self.project.fps or 24.0)
+        self.table.setUpdatesEnabled(False)
+        self.table.blockSignals(True)
+        try:
+            self.table.setRowCount(len(filtered_shots))
+            for r, shot in enumerate(filtered_shots):
+                p_state = self.vfx_shot_state.get(shot.shot_id, {})
+                comp_disp = p_state.get("comp_display", "-")
+                eff_fps = self.project.effective_shot_fps(shot)
+                is_fps_override = shot.fps > 0.0 and abs(shot.fps - proj_fps) > 1e-3
+                cols = (
+                    shot.shot_id,
+                    shot.name,
+                    self.get_shot_timeline_name(shot),
+                    shot.start_tc,
+                    shot.end_tc,
+                    shot.duration,
+                    f"{eff_fps:g}",
+                    shot.handles,
+                    shot.status,
+                    p_state.get("plate_ver", "-"),
+                    p_state.get("tl_comp", "None"),
+                    comp_disp,
+                    shot.notes,
+                )
+                for c, val in enumerate(cols):
+                    item = QTableWidgetItem(str(val or ""))
+                    if c == fps_col_idx and is_fps_override:
+                        item.setForeground(color_update)
+                        item.setToolTip(f"Shot FPS override ({eff_fps:g} fps; Project Default: {proj_fps:g} fps)")
+                    elif c == status_col_idx:
+                        qcol = status_qcolors.get(shot.status)
+                        if qcol is not None:
+                            item.setForeground(qcol)
+                    elif c == comp_col_idx and comp_disp != "-":
+                        if "OK" in comp_disp:
+                            item.setForeground(color_ok)
+                        elif "Update" in comp_disp or "Selected" in comp_disp:
+                            item.setForeground(color_update)
+                        elif "New" in comp_disp:
+                            item.setForeground(color_new)
+                    self.table.setItem(r, c, item)
 
-        for r, shot in enumerate(filtered_shots):
-            p_state = self.vfx_shot_state.get(shot.shot_id, {})
-            cols = [
-                shot.shot_id,
-                shot.name,
-                self.get_shot_timeline_name(shot),
-                shot.start_tc,
-                shot.end_tc,
-                shot.duration,
-                shot.handles,
-                shot.status,
-                p_state.get("plate_ver", "-"),
-                p_state.get("tl_comp", "None"),
-                p_state.get("comp_display", "-"),
-                shot.notes,
-            ]
-            for c, val in enumerate(cols):
-                item = QTableWidgetItem(str(val or ""))
-                if c == 7:
-                    col_hex = status_color_map.get(shot.status, "")
-                    if col_hex:
-                        item.setForeground(normalize_qcolor(col_hex))
-                elif c == 10:
-                    disp = p_state.get("comp_display", "")
-                    if "OK" in disp:
-                        item.setForeground(QColor("#4DAB9A"))
-                    elif "Update" in disp or "Selected" in disp:
-                        item.setForeground(QColor("#FFA344"))
-                    elif "New" in disp:
-                        item.setForeground(QColor("#529CCA"))
-                self.table.setItem(r, c, item)
+            if filtered_shots and (not self._columns_sized or scan_vfx):
+                self.table.resizeColumnsToContents()
+                self._columns_sized = True
+        finally:
+            self.table.blockSignals(False)
+            self.table.setUpdatesEnabled(True)
 
         active_st = self.filter_status_cb.currentText()
         self.kpi_bar.update_data(self.project, all_shots, "" if active_st == "All Statuses" else active_st)
@@ -835,10 +956,19 @@ class ResolveHubWindow(QMainWindow):
             self.refresh_table(scan_vfx=False)
 
     def _on_clear_filter(self):
+        self._search_timer.stop()
+        self.search_edit.blockSignals(True)
         self.search_edit.clear()
+        self.search_edit.blockSignals(False)
+        self.filter_timeline_cb.blockSignals(True)
         self.filter_timeline_cb.setCurrentIndex(0)
+        self.filter_timeline_cb.blockSignals(False)
+        self.filter_seq_cb.blockSignals(True)
         self.filter_seq_cb.setCurrentIndex(0)
+        self.filter_seq_cb.blockSignals(False)
+        self.filter_status_cb.blockSignals(True)
         self.filter_status_cb.setCurrentIndex(0)
+        self.filter_status_cb.blockSignals(False)
         self.kpi_bar.set_active_filter("")
         self.refresh_table(scan_vfx=False)
 
@@ -869,6 +999,23 @@ class ResolveHubWindow(QMainWindow):
         menu.setStyleSheet(get_active_stylesheet())
 
         act_props = menu.addAction(f"Shot Properties ({first.shot_id})...")
+        tl_menu = menu.addMenu(f"Assign to Timeline ({count})" if count > 1 else "Assign to Timeline")
+        tl_menu.setStyleSheet(get_active_stylesheet())
+        r_proj = get_current_project(self.resolve)
+        resolve_tls = [tl.GetName() for tl in list_timelines(r_proj) if tl and tl.GetName()] if r_proj else []
+        proj_tls = self.project.all_timelines() if self.project else []
+        tl_choices: List[str] = []
+        for t_name in resolve_tls + proj_tls:
+            if t_name and t_name not in tl_choices:
+                tl_choices.append(t_name)
+        tl_actions: Dict[QAction, str] = {}
+        for t_name in tl_choices:
+            act_tl = tl_menu.addAction(t_name)
+            tl_actions[act_tl] = t_name
+        if tl_choices:
+            tl_menu.addSeparator()
+        act_clear_tl = tl_menu.addAction("Clear Timeline")
+        tl_actions[act_clear_tl] = ""
         menu.addSeparator()
 
         act_export = menu.addAction(
@@ -878,7 +1025,7 @@ class ResolveHubWindow(QMainWindow):
             f"Render as Comp ({count})..." if count > 1 else f"Render as Comp ({first.shot_id})..."
         )
         act_load = menu.addAction(
-            f"Load Comp(s) to Timeline ({count})..." if count > 1 else f"Load Comp to Timeline ({first.shot_id})..."
+            f"Load Assets to Timeline ({count} Shots)..." if count > 1 else f"Load Assets to Timeline ({first.shot_id})..."
         )
         menu.addSeparator()
 
@@ -903,6 +1050,8 @@ class ResolveHubWindow(QMainWindow):
 
         if action == act_props:
             self._on_edit_shot_properties(first)
+        elif action in tl_actions:
+            self._on_assign_shots_to_timeline(sel_shots, tl_actions[action])
         elif action == act_export:
             self.open_export_plates_dialog(sel_shots, f"Selected ({count})", default_mode="plate")
         elif action == act_comp:
@@ -941,22 +1090,34 @@ class ResolveHubWindow(QMainWindow):
             shot_code = f"{int(data.get('shot_num', DEFAULT_SHOT_START)):04d}"
         norm_id = format_shot_id(seq, shot_code)
 
+        tl_name = str(data.get("timeline") or "").strip()
         seq_obj = self.project.get_or_create_sequence(seq)
-        if data.get("timeline"):
-            seq_obj.timeline = data["timeline"]
 
         dur_f = int(data.get("dur_f") or 0)
-        fps = float(data.get("fps") or self.project.fps or 24.0)
-        dur_str = f"{dur_f} ({dur_f / fps:.2f}s)" if dur_f > 0 else ""
-
+        has_fps_key = "fps" in data
+        clip_fps = parse_fps_value(data.get("fps"))
         existing = self.project.get_shot(norm_id)
+        if clip_fps > 0.0:
+            eff_fps = clip_fps
+        elif has_fps_key:
+            eff_fps = float(self.project.fps or 24.0)
+        else:
+            eff_fps = self.project.effective_shot_fps(existing)
+        dur_str = f"{dur_f} ({dur_f / max(1.0, eff_fps):.2f}s)" if dur_f > 0 else ""
+
         if existing:
             rec = existing
             rec.name = data.get("clip_name", rec.name)
+            if tl_name:
+                rec.timeline = tl_name
             rec.start_tc = data.get("start_tc", rec.start_tc)
             rec.end_tc = data.get("end_tc", rec.end_tc)
             if dur_str:
                 rec.duration = dur_str
+            if has_fps_key:
+                rec.fps = round(clip_fps, 3) if clip_fps > 0.0 else 0.0
+            elif clip_fps > 0.0:
+                rec.fps = round(clip_fps, 3)
             rec.handles = str(data.get("handles", rec.handles))
             rec.status = data.get("status", rec.status)
             if data.get("notes"):
@@ -965,14 +1126,19 @@ class ResolveHubWindow(QMainWindow):
             rec = Shot(
                 shot_id=norm_id,
                 name=data.get("clip_name", ""),
+                timeline=tl_name,
                 start_tc=data.get("start_tc", ""),
                 end_tc=data.get("end_tc", ""),
                 duration=dur_str,
                 handles=str(data.get("handles", DEFAULT_HANDLES)),
                 status=data.get("status", "Pending"),
                 notes=data.get("notes", ""),
+                fps=round(clip_fps, 3) if clip_fps > 0.0 else 0.0,
             )
             self.project.add_shot(rec)
+
+        if rec.timeline:
+            seq_obj.add_timeline(rec.timeline)
 
         if data.get("sync_marker", True):
             update_shot_vfx_marker(
@@ -1007,7 +1173,7 @@ class ResolveHubWindow(QMainWindow):
         self.quick_shot_spin.setValue(int(res["shot_num"]) + DEFAULT_SHOT_STEP)
         self.global_handles = int(res["handles"])
 
-        self.refresh_table(scan_vfx=True)
+        self.refresh_table(scan_vfx=True, shot_ids=[rec.shot_id])
         self.save_session()
         self.statusBar().showMessage(f"Assigned {rec.shot_id} to clip '{clip_info['clip_name']}'.")
 
@@ -1036,8 +1202,10 @@ class ResolveHubWindow(QMainWindow):
 
         max_num = self.quick_shot_spin.value()
         last_seq = self.quick_seq_edit.text().strip() or DEFAULT_SEQ_PREFIX
+        assigned_ids: List[str] = []
         for item in assignments:
-            self._upsert_assigned_shot(item)
+            rec = self._upsert_assigned_shot(item)
+            assigned_ids.append(rec.shot_id)
             last_seq = item.get("seq", last_seq)
             max_num = max(max_num, int(item.get("shot_num", 0)) + DEFAULT_SHOT_STEP)
 
@@ -1045,7 +1213,7 @@ class ResolveHubWindow(QMainWindow):
         self.quick_shot_spin.setValue(max_num)
         self.global_handles = int(assignments[0].get("handles", self.global_handles))
 
-        self.refresh_table(scan_vfx=True)
+        self.refresh_table(scan_vfx=True, shot_ids=assigned_ids)
         self.save_session()
         self.statusBar().showMessage(f"Batch assigned {len(assignments)} shot(s) from timeline.")
 
@@ -1079,7 +1247,7 @@ class ResolveHubWindow(QMainWindow):
             return
         target_shots = target_shots if target_shots is not None else self._get_scoped_shots()
         if not target_shots:
-            QMessageBox.information(self, "Load Comps", "No shots in current scope to load comps for.")
+            QMessageBox.information(self, "Load Assets", "No shots in current scope to load assets for.")
             return
         dlg = ResolveLoadCompsDialog(self, self, target_shots, scope_label)
         dlg.exec_()
@@ -1147,13 +1315,35 @@ class ResolveHubWindow(QMainWindow):
     # SHARED PIPELINE WORKFLOWS (PROPERTIES, REMOVE, QT EXPORT, CLOUD SYNC, APPS)
     # =========================================================================
 
+    def _on_assign_shots_to_timeline(self, shots: List[Shot], timeline_name: str):
+        if not self.project or not shots:
+            return
+        cleaned = str(timeline_name or "").strip()
+        shot_ids: List[str] = []
+        for s in shots:
+            s.timeline = cleaned
+            if cleaned and s.seq:
+                self.project.get_or_create_sequence(s.seq).add_timeline(cleaned)
+            if s.shot_id:
+                shot_ids.append(s.shot_id)
+        self.refresh_table(scan_vfx=True, shot_ids=shot_ids)
+        self.save_session()
+        if cleaned:
+            self.statusBar().showMessage(f"Assigned {len(shots)} shot(s) to timeline '{cleaned}'.")
+        else:
+            self.statusBar().showMessage(f"Cleared timeline assignment for {len(shots)} shot(s).")
+
     def _on_edit_shot_properties(self, shot: Shot):
         if not self.project or not shot:
             return
+        prev_tl = self.get_shot_timeline_name(shot)
         dlg = ShotPropertiesDialog(self, self.project, shot)
         if dlg.exec_() == QDialog.Accepted:
             self._sync_status_filter_options()
-            self.refresh_table(scan_vfx=True)
+            if self.get_shot_timeline_name(shot) != prev_tl:
+                self.refresh_table(scan_vfx=True, shot_ids=[shot.shot_id])
+            else:
+                self.refresh_table(scan_vfx=False)
             self.save_session()
             self.statusBar().showMessage(f"Updated properties for {shot.shot_id}.")
 
@@ -1171,12 +1361,13 @@ class ResolveHubWindow(QMainWindow):
         for sid in shot_ids:
             ok, msg = self.repo.remove_shot(self.project, sid, delete_from_disk=delete_from_disk)
             if ok:
+                self.vfx_shot_state.pop(sid, None)
                 removed += 1
             else:
                 errors.append(msg)
 
         if removed:
-            self.refresh_table(scan_vfx=True)
+            self.refresh_table(scan_vfx=False)
             self.save_session()
             mode_note = "deleted from disk" if delete_from_disk else "kept files on disk"
             self.statusBar().showMessage(f"Removed {removed} shot(s) ({mode_note}).")
@@ -1216,7 +1407,6 @@ class ResolveHubWindow(QMainWindow):
             return
         if dlg.initial_sequence:
             project.get_or_create_sequence(dlg.initial_sequence)
-            os.makedirs(os.path.join(project.vfx_root, dlg.initial_sequence), exist_ok=True)
         self.repo.save(project)
         if dlg.create_excel and not os.path.exists(project.default_excel_path):
             save_shots_to_excel(
@@ -1224,6 +1414,7 @@ class ResolveHubWindow(QMainWindow):
                 project.all_shots(),
                 thumb_dir=project.thumbnails_dir,
                 project_name=project.name,
+                default_fps=project.fps,
             )
         self.project_bar.select_or_insert(dlg.root_dir)
         self.load_project(dlg.root_dir)
@@ -1359,6 +1550,7 @@ class ResolveHubWindow(QMainWindow):
             last_modified=now_ts,
             custom_field_names=self.project.shot_custom_fields,
             status_colors=self.project.get_status_property().color_map(),
+            default_fps=self.project.fps,
         )
         if ok:
             self.statusBar().showMessage(

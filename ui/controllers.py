@@ -1,16 +1,20 @@
 """Shared UI controllers & workflow helpers reused across Project Manager, DCC Launcher, and Resolve UI."""
 
 import os
+import re
 import shutil
+import struct
+import sys
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from qtpy.QtCore import Qt
-from qtpy.QtWidgets import QApplication, QMessageBox, QWidget
+from qtpy.QtCore import QByteArray, QEventLoop, QMimeData, Qt, QThread, QUrl, Signal
+from qtpy.QtWidgets import QApplication, QMessageBox, QProgressDialog, QWidget
 
 from config import get_ocio_config, load_user_settings, open_path_in_os, save_user_settings
 from core.io.excel import merge_shots_from_excel, save_shots_to_excel
 from core.io.google_sheets import (
     GoogleSheetSyncClient,
+    build_column_schema,
     compare_timestamps,
     format_iso_timestamp,
     smart_merge,
@@ -210,9 +214,9 @@ def build_shot_dcc_context(
     sf = shot_obj.start_frame if shot_obj else 1001
     ef = shot_obj.end_frame if shot_obj else 1065
     fps = (
-        shot_obj.fps
-        if (shot_obj and shot_obj.fps > 0)
-        else (project.fps if project else 24.0)
+        project.effective_shot_fps(shot_obj)
+        if project
+        else (shot_obj.fps if (shot_obj and shot_obj.fps > 0) else 24.0)
     )
     w, h = project.resolution if project else (1920.0, 1080.0)
     if shot_obj and shot_obj.resolution:
@@ -290,6 +294,7 @@ def version_up_dcc_scene(
     if plugin:
         ok, msg = plugin.version_up_scene(scene_dict["filepath"], new_path, shot_context=ctx)
     else:
+        os.makedirs(os.path.dirname(new_path), exist_ok=True)
         shutil.copy2(scene_dict["filepath"], new_path)
         ok, msg = True, f"Copied to {os.path.basename(new_path)}"
 
@@ -315,7 +320,7 @@ def build_qt_clip_info(
     sh_obj = project.get_shot(shot_id)
     sf = sh_obj.start_frame if sh_obj else 1001
     ef = sh_obj.end_frame if sh_obj else 1065
-    eff_fps = sh_obj.fps if (sh_obj and sh_obj.fps > 0) else project.fps
+    eff_fps = project.effective_shot_fps(sh_obj)
     shot_info = {"startFrame": sf, "endFrame": ef, "fps": eff_fps}
 
     src_path = media_record.get("version_dir") if media_record.get("is_sequence") else media_record.get("first_file_path", "")
@@ -392,9 +397,14 @@ def open_send_to_client_dialog(
     return dlg
 
 
-def save_project_session(project: Project, repo: ProjectRepository, write_excel: bool = True) -> str:
+def save_project_session(
+    project: Project,
+    repo: ProjectRepository,
+    write_excel: bool = True,
+    timestamp: Optional[str] = None,
+) -> str:
     """Persist project.json and optionally <Project>_ShotList.xlsx. Returns ISO timestamp."""
-    now_ts = format_iso_timestamp()
+    now_ts = timestamp or format_iso_timestamp()
     project.last_modified = now_ts
     repo.save(project)
     if write_excel:
@@ -406,8 +416,68 @@ def save_project_session(project: Project, repo: ProjectRepository, write_excel:
             last_modified=now_ts,
             custom_field_names=project.shot_custom_fields,
             status_colors=project.get_status_property().color_map(),
+            default_fps=project.fps,
         )
     return now_ts
+
+
+class _CloudSyncWorker(QThread):
+    """Background worker for Google Sheet HTTP calls so the Qt UI stays responsive."""
+
+    progress = Signal(str)
+
+    def __init__(self, fn: Callable[[Callable[[str], None]], Any]):
+        super().__init__()
+        self._fn = fn
+        self.result: Any = None
+        self.error: Optional[Exception] = None
+
+    def run(self) -> None:
+        try:
+            self.result = self._fn(self.progress.emit)
+        except Exception as exc:
+            self.error = exc
+
+
+def _run_cloud_task_with_progress(
+    parent: Optional[QWidget],
+    title: str,
+    initial_text: str,
+    fn: Callable[[Callable[[str], None]], Any],
+) -> Any:
+    """Execute a blocking cloud sync callable on a worker thread with a modal progress dialog."""
+    dlg = QProgressDialog(initial_text, None, 0, 0, parent)
+    dlg.setWindowTitle(title)
+    dlg.setWindowModality(Qt.WindowModal)
+    dlg.setWindowFlags(dlg.windowFlags() & ~Qt.WindowCloseButtonHint)
+    dlg.setMinimumDuration(0)
+    dlg.setCancelButton(None)
+    dlg.setAutoClose(False)
+    dlg.setAutoReset(False)
+    dlg.setMinimumWidth(360)
+    try:
+        from ui.theme import get_active_stylesheet
+        dlg.setStyleSheet(get_active_stylesheet())
+    except Exception:
+        pass
+    dlg.show()
+
+    worker = _CloudSyncWorker(fn)
+    loop = QEventLoop()
+    worker.progress.connect(dlg.setLabelText, Qt.QueuedConnection)
+    worker.finished.connect(loop.quit, Qt.QueuedConnection)
+    try:
+        worker.start()
+        if not worker.isFinished():
+            loop.exec_()
+    finally:
+        worker.wait()
+        dlg.close()
+        dlg.deleteLater()
+
+    if worker.error is not None:
+        raise worker.error
+    return worker.result
 
 
 def sync_google_sheet_interactive(
@@ -422,13 +492,18 @@ def sync_google_sheet_interactive(
         return False, "NO_URL"
 
     client = GoogleSheetSyncClient(url)
-    QApplication.processEvents()
-    ok, msg, remote_meta = client.get_remote_meta()
+    ok, msg, remote_meta = _run_cloud_task_with_progress(
+        parent,
+        "Google Sheet Sync",
+        "Checking Google Sheet status...",
+        lambda _prog: client.get_remote_meta(),
+    )
     if not ok:
         QMessageBox.warning(parent, "Cloud Connection Error", msg)
         return False, msg
 
     remote_ts = remote_meta.get("last_modified", "")
+    remote_script_version = int(remote_meta.get("script_version") or 1)
     local_ts = project.last_modified or format_iso_timestamp()
     comp = compare_timestamps(local_ts, remote_ts)
 
@@ -445,17 +520,33 @@ def sync_google_sheet_interactive(
 
     if comp == "LOCAL_NEWER" or not remote_ts:
         now_ts = format_iso_timestamp()
-        push_ok, push_msg, payload = client.push_shots(
-            project_name=project.name,
-            shots=project.all_shots(),
-            last_modified=now_ts,
-            thumb_dir=project.thumbnails_dir,
-            custom_field_names=project.shot_custom_fields,
+        shots_snapshot = list(project.all_shots())
+        custom_fields_snapshot = list(project.shot_custom_fields)
+        column_schema_snapshot = build_column_schema(
+            project.shot_properties,
+            project.list_artists(),
+            shots_snapshot,
+        )
+        push_ok, push_msg, payload = _run_cloud_task_with_progress(
+            parent,
+            "Google Sheet Sync",
+            f"Pushing {len(shots_snapshot)} shots to Google Sheet...",
+            lambda prog: client.push_shots(
+                project_name=project.name,
+                shots=shots_snapshot,
+                last_modified=now_ts,
+                thumb_dir=project.thumbnails_dir,
+                custom_field_names=custom_fields_snapshot,
+                column_schema=column_schema_snapshot,
+                remote_script_version=remote_script_version,
+                on_progress=prog,
+                default_fps=project.fps,
+            ),
         )
         if push_ok:
             project.last_modified = now_ts
             project.last_sync_time = now_ts
-            save_project_session(project, repo, write_excel=True)
+            save_project_session(project, repo, write_excel=True, timestamp=now_ts)
             drive_err = payload.get("drive_error") if isinstance(payload, dict) else None
             if drive_err:
                 QMessageBox.warning(parent, "Drive Permission Needed", f"Shots synced, but Drive reported:\n{drive_err}")
@@ -466,9 +557,19 @@ def sync_google_sheet_interactive(
         return False, push_msg
 
     if comp == "REMOTE_NEWER":
-        pull_ok, pull_msg, r_shots, r_meta = client.pull_all_shots()
+        pull_ok, pull_msg, r_shots, r_meta = _run_cloud_task_with_progress(
+            parent,
+            "Google Sheet Sync",
+            "Pulling updates from Google Sheet...",
+            lambda _prog: client.pull_all_shots(),
+        )
         if pull_ok:
-            merged = smart_merge(project.all_shots(), r_shots)
+            merged = smart_merge(
+                project.all_shots(),
+                r_shots,
+                custom_field_names=project.shot_custom_fields,
+                default_fps=project.fps,
+            )
             project.replace_shots(merged)
             r_ts = r_meta.get("last_modified") or format_iso_timestamp()
             project.last_modified = r_ts
@@ -482,6 +583,7 @@ def sync_google_sheet_interactive(
                 last_modified=r_ts,
                 custom_field_names=project.shot_custom_fields,
                 status_colors=project.get_status_property().color_map(),
+                default_fps=project.fps,
             )
             if on_pulled:
                 on_pulled()
@@ -491,3 +593,107 @@ def sync_google_sheet_interactive(
         return False, pull_msg
 
     return True, "OK"
+
+
+def _get_media_attr(item: Any, key: str, default: Any = "") -> Any:
+    if hasattr(item, "get"):
+        return item.get(key, default)
+    return getattr(item, key, default)
+
+
+def collect_media_clipboard_paths(media_items: List[Any], copy_folders: bool = False) -> List[str]:
+    """Resolve existing absolute file or version-folder paths for selected media items."""
+    paths: List[str] = []
+    seen = set()
+
+    def _add_path(raw_path: str) -> None:
+        if not raw_path:
+            return
+        abs_path = os.path.abspath(raw_path)
+        key = os.path.normcase(abs_path)
+        if key not in seen:
+            seen.add(key)
+            paths.append(abs_path)
+
+    for item in media_items or []:
+        folder_path = _get_media_attr(item, "folder_path", "")
+        version_dir = _get_media_attr(item, "version_dir", "")
+        if copy_folders:
+            target_folder = version_dir or folder_path
+            if target_folder and os.path.isdir(target_folder):
+                _add_path(target_folder)
+            continue
+
+        folder = folder_path or version_dir
+        if _get_media_attr(item, "is_sequence", False):
+            display_file = _get_media_attr(item, "display_file", "")
+            matched_frames: List[str] = []
+            m = re.match(r"^(.*?)(#+)(\.[^.]+)$", display_file) or re.match(r"^(.*?)(#+)(.*)$", display_file)
+            if m and folder and os.path.isdir(folder):
+                prefix, hashes, suffix = m.groups()
+                flags = re.IGNORECASE if sys.platform == "win32" else 0
+                pattern = re.compile(
+                    f"^{re.escape(prefix)}\\d{{{len(hashes)}}}{re.escape(suffix)}$",
+                    flags=flags,
+                )
+                try:
+                    with os.scandir(folder) as it:
+                        matched_entries = [
+                            entry
+                            for entry in it
+                            if entry.is_file() and pattern.match(entry.name)
+                        ]
+                    matched_entries.sort(key=lambda e: e.name.lower())
+                    for entry in matched_entries:
+                        _add_path(entry.path)
+                        matched_frames.append(entry.path)
+                except OSError:
+                    pass
+
+            if not matched_frames:
+                first_file = _get_media_attr(item, "first_file_path", "")
+                if first_file and os.path.isfile(first_file):
+                    _add_path(first_file)
+                elif folder and os.path.isdir(folder):
+                    _add_path(folder)
+        else:
+            first_file = _get_media_attr(item, "first_file_path", "")
+            if first_file and os.path.isfile(first_file):
+                _add_path(first_file)
+            elif folder and os.path.isdir(folder):
+                _add_path(folder)
+
+    return paths
+
+
+def copy_paths_to_clipboard(paths: List[str]) -> Tuple[bool, str]:
+    """Copy existing local file/folder paths to the OS clipboard as file URLs."""
+    existing: List[str] = []
+    seen = set()
+    for p in paths or []:
+        if not p:
+            continue
+        abs_path = os.path.abspath(p)
+        if not os.path.exists(abs_path):
+            continue
+        key = os.path.normcase(abs_path)
+        if key not in seen:
+            seen.add(key)
+            existing.append(abs_path)
+
+    if not existing:
+        return False, "No existing media files or folders found to copy."
+
+    clipboard = QApplication.clipboard()
+    if clipboard is None:
+        return False, "System clipboard is unavailable."
+
+    mime = QMimeData()
+    mime.setUrls([QUrl.fromLocalFile(p) for p in existing])
+    if sys.platform == "win32":
+        mime.setData(
+            'application/x-qt-windows-mime;value="Preferred DropEffect"',
+            QByteArray(struct.pack("<I", 1)),
+        )
+    clipboard.setMimeData(mime)
+    return True, f"Copied {len(existing)} path(s) to clipboard."

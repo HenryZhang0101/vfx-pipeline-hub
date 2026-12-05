@@ -12,7 +12,7 @@ from qtpy.QtCore import (
     QTimer,
     Signal,
 )
-from qtpy.QtGui import QColor, QFont, QIcon
+from qtpy.QtGui import QColor, QFont, QIcon, QKeySequence
 from qtpy.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -24,6 +24,7 @@ from qtpy.QtWidgets import (
     QLineEdit,
     QMenu,
     QMessageBox,
+    QShortcut,
     QTableView,
     QVBoxLayout,
     QWidget,
@@ -33,6 +34,7 @@ from config import open_path_in_os
 from core.models import MediaItem, PROPERTY_COLOR_PALETTE, Project, Shot
 from core.storage import ProjectRepository
 from tools import ToolRegistry
+from ui.controllers import collect_media_clipboard_paths, copy_paths_to_clipboard
 from ui.theme import get_active_stylesheet
 from ui.widgets.property_widgets import make_color_dot_icon
 from ui.widgets.thumbnail_worker import render_thumbnail_icon
@@ -440,6 +442,9 @@ class MediaManagerPanel(QWidget):
         self.media_table.setColumnHidden(self.COL_SHOT, True)
 
         self.media_table.doubleClicked.connect(lambda _: self.play_selected_in_djv())
+        self._copy_shortcut = QShortcut(QKeySequence.Copy, self.media_table)
+        self._copy_shortcut.setContext(Qt.WidgetShortcut)
+        self._copy_shortcut.activated.connect(self.copy_selected_media_to_clipboard)
         layout.addWidget(self.media_table, 1)
 
     def _assign_context(
@@ -636,7 +641,11 @@ class MediaManagerPanel(QWidget):
             open_path_in_os(paths[0])
             return
 
-        fps = self._project.fps if self._project else 24.0
+        if self._project:
+            primary_shot = self._project.get_shot(getattr(selected[0], "shot_id", ""))
+            fps = self._project.effective_shot_fps(primary_shot)
+        else:
+            fps = 24.0
         ocio_cfg = self._project.effective_ocio_config if self._project else None
         ok, msg = djv.play_media_list(paths, speed=fps, ocio_config=ocio_cfg)
         if not ok:
@@ -652,6 +661,43 @@ class MediaManagerPanel(QWidget):
         if folder and os.path.isdir(folder):
             open_path_in_os(folder)
 
+    def copy_selected_media_to_clipboard(
+        self,
+        media_items: Optional[List[MediaItem]] = None,
+        copy_folders: bool = False,
+    ) -> None:
+        items = list(media_items) if media_items is not None else self.selected_media_items()
+        if not items:
+            return
+        paths = collect_media_clipboard_paths(items, copy_folders=copy_folders)
+        ok, err_msg = copy_paths_to_clipboard(paths)
+        if not ok:
+            self.status_message.emit(err_msg)
+            return
+
+        if copy_folders:
+            if len(paths) == 1 and len(items) == 1:
+                msg = (
+                    f"Copied version folder to clipboard "
+                    f"({items[0].shot_id} {items[0].identifier} {items[0].version})"
+                )
+            else:
+                msg = f"Copied {len(paths)} version folder{'s' if len(paths) != 1 else ''} to clipboard"
+        else:
+            if len(items) == 1 and len(paths) == 1:
+                msg = f"Copied media file to clipboard ({os.path.basename(paths[0])})"
+            elif len(items) == 1:
+                msg = (
+                    f"Copied {len(paths)} sequence frames to clipboard "
+                    f"({items[0].identifier} {items[0].version})"
+                )
+            else:
+                msg = (
+                    f"Copied {len(paths)} media file{'s' if len(paths) != 1 else ''} "
+                    f"from {len(items)} items to clipboard"
+                )
+        self.status_message.emit(msg)
+
     def _on_open_exports_folder(self, shot_id: str = ""):
         if not self._project:
             return
@@ -659,8 +705,15 @@ class MediaManagerPanel(QWidget):
         if not sid:
             return
         exp_dir = os.path.join(self._project.exports_dir, sid)
-        os.makedirs(exp_dir, exist_ok=True)
-        open_path_in_os(exp_dir)
+        if os.path.isdir(exp_dir):
+            open_path_in_os(exp_dir)
+        elif self._project.exports_dir and os.path.isdir(self._project.exports_dir):
+            open_path_in_os(self._project.exports_dir)
+            self.status_message.emit(
+                f"No export folder for {sid} yet — opened {self._project.exports_dir}"
+            )
+        else:
+            self.status_message.emit(f"Export folder does not exist yet: {exp_dir}")
 
     def _on_batch_set_color(self, color_hex: str):
         if not self._project:
@@ -747,6 +800,23 @@ class MediaManagerPanel(QWidget):
                         lambda _=False, items=list(playable_sel): self._emit_qt_export("qt_review", items)
                     )
                 menu.addSeparator()
+
+            copy_lbl = f"Copy Media ({count} selected)" if count > 1 else "Copy Media"
+            act_copy = menu.addAction(copy_lbl)
+            act_copy.setShortcut(QKeySequence.Copy)
+            act_copy.triggered.connect(
+                lambda _=False, items=list(selected_media): self.copy_selected_media_to_clipboard(
+                    items, copy_folders=False
+                )
+            )
+            copy_dir_lbl = f"Copy Version Folders ({count})" if count > 1 else "Copy Version Folder"
+            act_copy_dir = menu.addAction(copy_dir_lbl)
+            act_copy_dir.triggered.connect(
+                lambda _=False, items=list(selected_media): self.copy_selected_media_to_clipboard(
+                    items, copy_folders=True
+                )
+            )
+            menu.addSeparator()
 
             # Color tag submenu (Notion-Dark palette)
             color_menu = menu.addMenu(f"Set Color{label_suffix}")

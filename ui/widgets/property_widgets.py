@@ -26,8 +26,11 @@ from core.models import (
     Project,
     PropertyType,
     ShotProperty,
+    format_fps_value,
+    parse_fps_value,
 )
 from ui.theme import get_active_stylesheet
+from ui.widgets.spec_widgets import FpsComboBox
 
 
 def normalize_qcolor(color_hex: str, fallback: str = DEFAULT_OPTION_COLOR) -> QColor:
@@ -517,6 +520,20 @@ def create_property_editor(
             if on_change:
                 w.value_changed.connect(on_change)
             return w, w.value, lambda v: w.set_value(v, emit=False)
+
+    if ptype == PropertyType.FPS:
+        proj_default = float(project.fps or 24.0) if project else 24.0
+        w = FpsComboBox(
+            fps=parse_fps_value(val_str),
+            project_default_fps=proj_default,
+        )
+        if on_change:
+            w.fps_changed.connect(lambda v: on_change(format_fps_value(v)))
+        return (
+            w,
+            lambda: format_fps_value(w.fps_value()),
+            lambda v: w.set_fps(parse_fps_value(v)),
+        )
 
     if ptype == PropertyType.DATE:
         w = DatePickerButton(value=val_str, compact=compact)

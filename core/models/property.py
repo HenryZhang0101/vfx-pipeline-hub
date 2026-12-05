@@ -16,6 +16,7 @@ class PropertyType:
     TEXT = "text"
     NUMBER = "number"
     CHECKBOX = "checkbox"
+    FPS = "fps"
 
     ALL: Tuple[str, ...] = (
         STATUS,
@@ -26,6 +27,7 @@ class PropertyType:
         TEXT,
         NUMBER,
         CHECKBOX,
+        FPS,
     )
 
     # Types a user can pick when creating a new custom property
@@ -49,6 +51,7 @@ class PropertyType:
         TEXT: "Text",
         NUMBER: "Number",
         CHECKBOX: "Checkbox",
+        FPS: "Frame Rate",
     }
 
     OPTION_BASED: Tuple[str, ...] = (STATUS, SELECT, MULTI_SELECT)
@@ -260,6 +263,20 @@ def default_artist_property() -> ShotProperty:
         key="assign",
         name="Artist",
         prop_type=PropertyType.PEOPLE,
+        options=[],
+        allow_multiple=False,
+        default_value="",
+        builtin=True,
+        show_in_table=True,
+    )
+
+
+def default_fps_property() -> ShotProperty:
+    """Factory for the built-in Frame Rate (FPS) property."""
+    return ShotProperty(
+        key="fps",
+        name="FPS",
+        prop_type=PropertyType.FPS,
         options=[],
         allow_multiple=False,
         default_value="",

@@ -733,7 +733,6 @@ class SlateDeliveryTool(BaseToolPlugin):
         if cancel_check and cancel_check():
             return False, "Cancelled"
 
-        os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
         ffmpeg_exe = self.get_ffmpeg()
         is_seq = bool(clip_info.get("is_sequence", False))
         width = int(clip_info.get("width", 1920))
@@ -834,6 +833,10 @@ class SlateDeliveryTool(BaseToolPlugin):
             if progress_callback:
                 progress_callback(0, total_frames, "Encoding...")
 
+            out_dir = os.path.dirname(os.path.abspath(output_path))
+            if out_dir:
+                os.makedirs(out_dir, exist_ok=True)
+
             proc = subprocess.Popen(
                 cmd,
                 stdout=subprocess.PIPE,
@@ -930,5 +933,4 @@ class SlateDeliveryTool(BaseToolPlugin):
             out_dir = os.path.join(project_root, folder)
         if shot_id:
             out_dir = os.path.join(out_dir, shot_id)
-        os.makedirs(out_dir, exist_ok=True)
         return out_dir

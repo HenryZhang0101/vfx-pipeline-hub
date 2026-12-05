@@ -6,6 +6,7 @@ from typing import Callable, Dict, List, Tuple
 from qtpy.QtCore import Qt
 from qtpy.QtGui import QPixmap
 from qtpy.QtWidgets import (
+    QComboBox,
     QDialog,
     QFileDialog,
     QFrame,
@@ -23,12 +24,12 @@ from qtpy.QtWidgets import (
 )
 
 from config import DEFAULT_HANDLES
-from core.models import Project, Shot, ShotProperty, format_resolution
+from core.models import Project, Shot, ShotProperty, format_resolution, parse_fps_value
 from core.storage import ProjectRepository
 from core.thumbnails import generate_shot_thumbnail, set_shot_thumbnail_from_image
 from ui.theme import get_active_stylesheet
 from ui.widgets.property_widgets import create_property_editor
-from ui.widgets.spec_widgets import FpsComboBox, ResolutionPickerWidget
+from ui.widgets.spec_widgets import ResolutionPickerWidget
 from ui.widgets.thumbnail_worker import clear_thumbnail_pixmap_cache, render_thumbnail_pixmap
 
 
@@ -214,7 +215,7 @@ class ShotPropertiesDialog(QDialog):
         frame_row.addWidget(self.handles_spin, 1)
         tech_outer.addLayout(frame_row)
 
-        # Row 2, 3 & 4: Resolution / FPS + Start TC / End TC
+        # Row 2, 3 & 4: Resolution + Start TC / End TC + Timeline
         tech_grid = QGridLayout()
         tech_grid.setHorizontalSpacing(12)
         tech_grid.setVerticalSpacing(8)
@@ -228,14 +229,6 @@ class ShotPropertiesDialog(QDialog):
         )
         self.res_picker.resolution_changed.connect(self._update_live_summary)
 
-        fps_lbl = QLabel("FPS:")
-        fps_lbl.setStyleSheet("color: #9B9A97;")
-        self.fps_combo = FpsComboBox(
-            fps=shot.fps if shot.fps > 0 else 0.0,
-            project_default_fps=float(project.fps or 24.0),
-        )
-        self.fps_combo.fps_changed.connect(self._update_live_summary)
-
         stc_lbl = QLabel("Start TC:")
         stc_lbl.setStyleSheet("color: #9B9A97;")
         self.start_tc_edit = QLineEdit(shot.start_tc or "")
@@ -246,16 +239,32 @@ class ShotPropertiesDialog(QDialog):
         self.end_tc_edit = QLineEdit(shot.end_tc or "")
         self.end_tc_edit.setPlaceholderText("01:00:02:17")
 
+        tl_lbl = QLabel("Timeline:")
+        tl_lbl.setStyleSheet("color: #9B9A97;")
+        self.timeline_combo = QComboBox()
+        self.timeline_combo.setEditable(True)
+        if self.timeline_combo.lineEdit() is not None:
+            self.timeline_combo.lineEdit().setPlaceholderText("e.g. Timeline 1 (optional)")
+        tl_options = [""]
+        for t in project.all_timelines():
+            if t and t not in tl_options:
+                tl_options.append(t)
+        if shot.timeline and shot.timeline not in tl_options:
+            tl_options.append(shot.timeline)
+        for t in tl_options:
+            self.timeline_combo.addItem(t)
+        self.timeline_combo.setCurrentText(shot.timeline or "")
+
         tech_grid.addWidget(res_lbl, 0, 0)
         tech_grid.addWidget(self.res_picker, 0, 1, 1, 3)
 
-        tech_grid.addWidget(fps_lbl, 1, 0)
-        tech_grid.addWidget(self.fps_combo, 1, 1, 1, 3)
+        tech_grid.addWidget(stc_lbl, 1, 0)
+        tech_grid.addWidget(self.start_tc_edit, 1, 1)
+        tech_grid.addWidget(etc_lbl, 1, 2)
+        tech_grid.addWidget(self.end_tc_edit, 1, 3)
 
-        tech_grid.addWidget(stc_lbl, 2, 0)
-        tech_grid.addWidget(self.start_tc_edit, 2, 1)
-        tech_grid.addWidget(etc_lbl, 2, 2)
-        tech_grid.addWidget(self.end_tc_edit, 2, 3)
+        tech_grid.addWidget(tl_lbl, 2, 0)
+        tech_grid.addWidget(self.timeline_combo, 2, 1, 1, 3)
 
         tech_grid.setColumnStretch(1, 1)
         tech_grid.setColumnStretch(3, 1)
@@ -329,11 +338,12 @@ class ShotPropertiesDialog(QDialog):
         for prop in schema_props:
             skey = prop.storage_key
             val = preserved.get(skey, self.shot.get_field(skey))
-            widget, getter, _ = create_property_editor(prop, self.project, val, compact=False)
+            on_chg = (lambda _v: self._update_live_summary()) if prop.key == "fps" else None
+            widget, getter, _ = create_property_editor(prop, self.project, val, compact=False, on_change=on_chg)
             self._prop_getters[skey] = getter
             prop_items.append((prop.name, widget))
             # Place Clip Name cleanly right after the built-in properties
-            if prop.key == "assign" and not inserted_clip:
+            if prop.key == "fps" and not inserted_clip:
                 prop_items.append(("Clip Name", self.clip_edit))
                 inserted_clip = True
 
@@ -411,11 +421,17 @@ class ShotPropertiesDialog(QDialog):
                 f"Could not import thumbnail from:\n{chosen}",
             )
 
+    def _current_fps_override(self) -> float:
+        getter = self._prop_getters.get("fps")
+        if getter is not None:
+            return parse_fps_value(getter())
+        return float(self.shot.fps or 0.0)
+
     def _update_live_summary(self) -> None:
         sf = self.sf_spin.value()
         ef = max(sf, self.ef_spin.value())
         dur = ef - sf + 1
-        fps_override = self.fps_combo.fps_value()
+        fps_override = self._current_fps_override()
         eff_fps = fps_override if fps_override > 0 else float(self.project.fps or 24.0)
         sec = dur / max(1.0, eff_fps)
         handles = self.handles_spin.value()
@@ -429,7 +445,7 @@ class ShotPropertiesDialog(QDialog):
         sf = self.sf_spin.value()
         ef = max(sf, self.ef_spin.value())
         dur = ef - sf + 1
-        fps_override = self.fps_combo.fps_value()
+        fps_override = self._current_fps_override()
         eff_fps = fps_override if fps_override > 0 else float(self.project.fps or 24.0)
 
         for skey, getter in self._prop_getters.items():
@@ -443,5 +459,6 @@ class ShotPropertiesDialog(QDialog):
         self.shot.resolution = self.res_picker.resolution_value()
         self.shot.start_tc = self.start_tc_edit.text().strip()
         self.shot.end_tc = self.end_tc_edit.text().strip()
+        self.shot.timeline = self.timeline_combo.currentText().strip()
         self.shot.notes = self.notes_edit.toPlainText().strip()
         self.accept()

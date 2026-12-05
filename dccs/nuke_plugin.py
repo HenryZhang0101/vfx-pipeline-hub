@@ -159,6 +159,7 @@ class NukeDCCPlugin(BaseDCCPlugin):
         include_nodes: bool = True,
     ) -> str:
         from core.timecode import format_shot_id
+        from dccs.nuke.context import is_movie_file, probe_movie_frame_count
 
         seq = shot_context.get("seq", "R01")
         shot = shot_context.get("shot", "0010")
@@ -237,6 +238,28 @@ class NukeDCCPlugin(BaseDCCPlugin):
             file_pat = p.get("nuke_pattern", "").replace("\\", "/")
             p_start = int(p.get("start_frame", start_f))
             p_end = int(p.get("end_frame", end_f))
+            is_seq = bool(p.get("is_sequence", True))
+            is_mov = (not is_seq) and is_movie_file(file_pat)
+
+            extra_read_lines: List[str] = []
+            if is_mov:
+                mov_frames = probe_movie_frame_count(p.get("first_file_path") or file_pat)
+                if mov_frames <= 0:
+                    mov_frames = max(1, end_f - start_f + 1)
+                r_first = 1
+                r_last = mov_frames
+                if start_f != 1:
+                    extra_read_lines.extend([
+                        ' frame_mode "start at"',
+                        f" frame {start_f}",
+                    ])
+            elif not is_seq:
+                r_first = 1
+                r_last = 1
+            else:
+                r_first = p_start
+                r_last = p_end
+
             node_name = re.sub(r"[^a-zA-Z0-9_]", "_", f"Read_{ident}_{ver}")
             xpos = idx * 180
             ypos = -160
@@ -249,10 +272,11 @@ class NukeDCCPlugin(BaseDCCPlugin):
                 " inputs 0",
                 f' file "{file_pat}"',
                 f' format "{format_str}"',
-                f" first {p_start}",
-                f" last {p_end}",
-                f" origfirst {p_start}",
-                f" origlast {p_end}",
+                f" first {r_first}",
+                f" last {r_last}",
+                *extra_read_lines,
+                f" origfirst {r_first}",
+                f" origlast {r_last}",
                 " origset true",
                 f" name {node_name}",
                 f' label "{ident} ({ver})\\n[value first]-[value last]"',

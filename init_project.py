@@ -30,6 +30,7 @@ def initialize_project_workspace(root_dir: str, project_name: str = "", fps: flo
             initial_shots,
             thumb_dir=project.thumbnails_dir,
             project_name=project.name,
+            default_fps=project.fps,
         )
         print(f"[Excel] Created linked VFX Excel: {project.default_excel_path}")
 

@@ -310,7 +310,6 @@ class MediaIngesterTool(BaseToolPlugin):
         target_dir = os.path.join(vfx_root, seq, shot, cat_folder, identifier, version)
 
         try:
-            os.makedirs(target_dir, exist_ok=True)
             files: List[str] = source_info.get("files", [])
             frames: List[int] = source_info.get("frames", [])
             is_seq: bool = source_info.get("is_sequence", False)
@@ -318,6 +317,12 @@ class MediaIngesterTool(BaseToolPlugin):
             total = len(files)
 
             existing_files = [f for f in files if os.path.isfile(f)]
+            if not existing_files:
+                return False, "No existing source files to ingest.", ""
+            if cancel_check and cancel_check():
+                return False, "Ingestion cancelled.", ""
+
+            os.makedirs(target_dir, exist_ok=True)
             total_bytes = 0
             for f in existing_files:
                 try:
@@ -405,7 +410,7 @@ class MediaIngesterTool(BaseToolPlugin):
             method_label = "Hardlinked" if mode == "hardlink" else "Copied"
             return (
                 True,
-                f"{method_label} {total} file(s) into {norm_id} [{category}/{identifier}/{version}]",
+                f"{method_label} {len(existing_files)} file(s) into {norm_id} [{category}/{identifier}/{version}]",
                 os.path.normpath(target_dir),
             )
         except Exception as e:

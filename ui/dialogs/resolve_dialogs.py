@@ -1,6 +1,7 @@
-"""DaVinci Resolve-specific Notion-Dark dialogs (Assign, Batch Assign, Export Plates/Comps, Load Comps)."""
+"""DaVinci Resolve-specific Notion-Dark dialogs (Assign, Batch Assign, Export Plates/Comps, Load Assets)."""
 
 import os
+import re
 from collections import defaultdict
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -17,8 +18,10 @@ from qtpy.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLabel,
     QLineEdit,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QProgressBar,
@@ -46,24 +49,28 @@ from config import (
 from core.io.resolve import (
     BUILTIN_MARKER_FIELD_DEFS,
     DEFAULT_MARKER_FIELDS,
+    TimelineCompIndex,
+    build_timeline_map,
     capture_shot_thumbnail_to_vfx,
     collect_timeline_clips,
     collect_timeline_markers,
-    find_shot_clips_on_timeline,
+    find_shot_clips_in_snapshot,
     format_shot_marker_note,
     get_current_project,
-    get_timeline_by_name,
     get_timeline_fps,
+    has_clip_at_frame,
     list_timelines,
     load_media_item_to_timeline,
     normalize_comp_render_files,
     normalize_plate_render_files,
     render_shot_job,
     save_resolve_comp_scenefiles,
+    snapshot_timeline_video_clips,
 )
-from core.models import MediaItem, Project, Shot
+from core.models import MediaItem, Project, Shot, parse_fps_value
 from core.timecode import format_shot_id, timecode_to_frame
 from ui.theme import get_active_stylesheet, get_app_icon
+from ui.widgets.spec_widgets import FpsComboBox
 
 
 def _project_status_names(project: Optional[Project]) -> List[str]:
@@ -263,9 +270,14 @@ class AssignShotDialog(QDialog):
         info_layout.addWidget(QLabel(clip_info["timeline"]), 1, 1)
 
         info_layout.addWidget(QLabel("Cut Range:"), 2, 0)
+        clip_fps = parse_fps_value(clip_info.get("fps"))
+        tl_fps = parse_fps_value(clip_info.get("timeline_fps"))
+        fps_note = f"{clip_fps:g} fps" if clip_fps > 0 else f"{tl_fps or 24.0:g} fps"
+        if tl_fps > 0 and clip_fps > 0 and abs(clip_fps - tl_fps) > 1e-3:
+            fps_note = f"{clip_fps:g} fps (TL: {tl_fps:g} fps)"
         range_str = (
             f"{clip_info['start_tc']} - {clip_info['end_tc']} "
-            f"({clip_info['dur_f']} frames @ {clip_info['fps']:.3g} fps)"
+            f"({clip_info['dur_f']} frames @ {fps_note})"
         )
         info_layout.addWidget(QLabel(range_str), 2, 1)
         layout.addWidget(info_frame)
@@ -288,9 +300,18 @@ class AssignShotDialog(QDialog):
         grid.addWidget(self.shot_spin, 1, 1)
 
         grid.addWidget(QLabel("Shot ID Preview:"), 2, 0)
+        preview_row = QHBoxLayout()
+        preview_row.setContentsMargins(0, 0, 0, 0)
+        preview_row.setSpacing(8)
         self.preview_lbl = QLabel()
         self.preview_lbl.setStyleSheet("font-weight: bold; font-size: 14px; color: #4DAB9A;")
-        grid.addWidget(self.preview_lbl, 2, 1)
+        preview_row.addWidget(self.preview_lbl)
+        self.exists_warn_lbl = QLabel()
+        self.exists_warn_lbl.setStyleSheet("font-size: 11px; color: #FFA344;")
+        self.exists_warn_lbl.setVisible(False)
+        preview_row.addWidget(self.exists_warn_lbl)
+        preview_row.addStretch()
+        grid.addLayout(preview_row, 2, 1)
 
         grid.addWidget(QLabel("Handles (+/- frames):"), 3, 0)
         self.handles_spin = QSpinBox()
@@ -298,16 +319,25 @@ class AssignShotDialog(QDialog):
         self.handles_spin.setValue(int(default_handles))
         grid.addWidget(self.handles_spin, 3, 1)
 
-        grid.addWidget(QLabel("Status:"), 4, 0)
+        grid.addWidget(QLabel("FPS:"), 4, 0)
+        proj_fps = float(project.fps or 24.0) if project else 24.0
+        init_fps = parse_fps_value(clip_info.get("fps"))
+        self.fps_combo = FpsComboBox(
+            fps=init_fps if init_fps > 0 else 0.0,
+            project_default_fps=proj_fps,
+        )
+        grid.addWidget(self.fps_combo, 4, 1)
+
+        grid.addWidget(QLabel("Status:"), 5, 0)
         self.status_cb = QComboBox()
         for st in _project_status_names(project):
             self.status_cb.addItem(st)
-        grid.addWidget(self.status_cb, 4, 1)
+        grid.addWidget(self.status_cb, 5, 1)
 
-        grid.addWidget(QLabel("Notes:"), 5, 0)
+        grid.addWidget(QLabel("Notes:"), 6, 0)
         self.notes_edit = QLineEdit()
         self.notes_edit.setPlaceholderText("Optional notes or description...")
-        grid.addWidget(self.notes_edit, 5, 1)
+        grid.addWidget(self.notes_edit, 6, 1)
 
         marker_row = QHBoxLayout()
         marker_row.setSpacing(8)
@@ -319,7 +349,7 @@ class AssignShotDialog(QDialog):
         marker_fields_btn.setToolTip("Choose which shot info is logged in Resolve timeline markers")
         marker_fields_btn.clicked.connect(self._on_configure_marker_fields)
         marker_row.addWidget(marker_fields_btn)
-        grid.addLayout(marker_row, 6, 0, 1, 2)
+        grid.addLayout(marker_row, 7, 0, 1, 2)
 
         layout.addLayout(grid)
         layout.addStretch()
@@ -354,7 +384,21 @@ class AssignShotDialog(QDialog):
     def _update_preview(self):
         seq = self.seq_edit.text().strip() or DEFAULT_SEQ_PREFIX
         shot_num = self.shot_spin.value()
-        self.preview_lbl.setText(format_shot_id(seq, shot_num))
+        sid = format_shot_id(seq, shot_num)
+        self.preview_lbl.setText(sid)
+        existing = self.project.get_shot(sid) if self.project else None
+        if existing:
+            self.preview_lbl.setStyleSheet("font-weight: bold; font-size: 14px; color: #FFA344;")
+            ex_tl = self.project.get_shot_timeline(existing) if self.project else ""
+            if ex_tl:
+                self.exists_warn_lbl.setText(f"(exists on '{ex_tl}' — will update)")
+            else:
+                self.exists_warn_lbl.setText("(exists — will update)")
+            self.exists_warn_lbl.setVisible(True)
+        else:
+            self.preview_lbl.setStyleSheet("font-weight: bold; font-size: 14px; color: #4DAB9A;")
+            self.exists_warn_lbl.clear()
+            self.exists_warn_lbl.setVisible(False)
 
     @property
     def result_data(self) -> Dict[str, Any]:
@@ -371,7 +415,7 @@ class AssignShotDialog(QDialog):
             "start_tc": self.clip_info.get("start_tc", ""),
             "end_tc": self.clip_info.get("end_tc", ""),
             "dur_f": self.clip_info.get("dur_f", 0),
-            "fps": self.clip_info.get("fps", 24.0),
+            "fps": self.fps_combo.fps_value(),
         }
 
 
@@ -524,7 +568,7 @@ class BatchAssignTimelineDialog(QDialog):
         marker_fields_btn = QPushButton("Fields...")
         marker_fields_btn.setToolTip("Choose which shot info is logged in Resolve timeline markers")
         marker_fields_btn.clicked.connect(
-            lambda: ResolveMarkerFieldsDialog(self, project=self.project).exec_()
+            lambda: ResolveMarkerFieldsDialog(self, project=self.vfx_project).exec_()
         )
         sel_bar.addWidget(marker_fields_btn)
 
@@ -536,12 +580,12 @@ class BatchAssignTimelineDialog(QDialog):
 
         # Preview table
         self.table = QTableWidget()
-        self.table.setColumnCount(7)
+        self.table.setColumnCount(8)
         self.table.setHorizontalHeaderLabels(
-            ["Include", "Shot ID", "Clip Name", "Start TC", "Duration", "Notes / Marker", "Action"]
+            ["Include", "Shot ID", "Clip Name", "Start TC", "Duration", "FPS", "Notes / Marker", "Action"]
         )
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
-        self.table.horizontalHeader().setSectionResizeMode(5, QHeaderView.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(6, QHeaderView.Stretch)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setAlternatingRowColors(True)
         self.table.itemChanged.connect(self._on_table_item_changed)
@@ -605,12 +649,27 @@ class BatchAssignTimelineDialog(QDialog):
         self.marker_color_cb.setVisible(is_markers)
         self._scan_preview()
 
-    def _existing_shot_by_tc(self, start_tc: str) -> Optional[Shot]:
+    def _existing_shot_by_tc(
+        self,
+        start_tc: str,
+        timeline_name: str = "",
+        clip_name: str = "",
+    ) -> Optional[Shot]:
         if not self.vfx_project or not start_tc:
             return None
+        tl_target = str(timeline_name or "").strip()
         for s in self.vfx_project.all_shots():
-            if s.start_tc and s.start_tc == start_tc:
-                return s
+            if not s.start_tc or s.start_tc != start_tc:
+                continue
+            if tl_target:
+                s_tl = self.vfx_project.get_shot_timeline(s)
+                if s_tl:
+                    if s_tl != tl_target:
+                        continue
+                else:
+                    if not clip_name or s.name != clip_name:
+                        continue
+            return s
         return None
 
     def _scan_preview(self):
@@ -635,7 +694,11 @@ class BatchAssignTimelineDialog(QDialog):
 
         self._rows = []
         for item in raw_items:
-            existing = self._existing_shot_by_tc(item["start_tc"])
+            existing = self._existing_shot_by_tc(
+                item["start_tc"],
+                timeline_name=item.get("timeline", ""),
+                clip_name=item.get("clip_name", ""),
+            )
             if existing:
                 shot_id = existing.shot_id
                 action = "Skip (Assigned)" if skip_existing else "Update"
@@ -694,9 +757,18 @@ class BatchAssignTimelineDialog(QDialog):
                 dur_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
                 self.table.setItem(r, 4, dur_item)
 
+                proj_fps = float(self.vfx_project.fps or 24.0) if self.vfx_project else 24.0
+                clip_fps = parse_fps_value(info.get("fps")) or proj_fps
+                fps_item = QTableWidgetItem(f"{clip_fps:g}")
+                fps_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                if abs(clip_fps - proj_fps) > 1e-3:
+                    fps_item.setForeground(QColor("#FFA344"))
+                    fps_item.setToolTip(f"Clip FPS ({clip_fps:g}) differs from Project Default ({proj_fps:g})")
+                self.table.setItem(r, 5, fps_item)
+
                 note_item = QTableWidgetItem(row["notes"])
                 note_item.setFlags(Qt.ItemIsEditable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
-                self.table.setItem(r, 5, note_item)
+                self.table.setItem(r, 6, note_item)
 
                 act_item = QTableWidgetItem(row["action"])
                 act_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
@@ -706,7 +778,7 @@ class BatchAssignTimelineDialog(QDialog):
                     act_item.setForeground(QColor("#FFA344"))
                 else:
                     act_item.setForeground(QColor("#9B9A97"))
-                self.table.setItem(r, 6, act_item)
+                self.table.setItem(r, 7, act_item)
 
             self._update_summary()
         finally:
@@ -726,7 +798,7 @@ class BatchAssignTimelineDialog(QDialog):
             val = item.text().strip()
             if val:
                 self._rows[r]["shot_id"] = val
-        elif c == 5:
+        elif c == 6:
             self._rows[r]["notes"] = item.text().strip()
 
     def _set_all_checked(self, state: bool):
@@ -905,13 +977,69 @@ class ResolveExportDialog(QDialog):
         tbl_bar.addWidget(self.count_lbl)
         layout.addLayout(tbl_bar)
 
+        # Batch Edit Bar (Identifier & Version)
+        self.batch_edit_bar = QFrame()
+        self.batch_edit_bar.setObjectName("card_frame")
+        batch_layout = QHBoxLayout(self.batch_edit_bar)
+        batch_layout.setContentsMargins(10, 6, 10, 6)
+        batch_layout.setSpacing(8)
+
+        batch_lbl = QLabel("BATCH EDIT:")
+        batch_lbl.setStyleSheet("color: #9B9A97; font-weight: bold;")
+        batch_layout.addWidget(batch_lbl)
+
+        batch_layout.addWidget(QLabel("Identifier:"))
+        self.batch_ident_cb = QComboBox()
+        self.batch_ident_cb.setEditable(True)
+        self.batch_ident_cb.setInsertPolicy(QComboBox.NoInsert)
+        self.batch_ident_cb.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.batch_ident_cb.setMinimumContentsLength(12)
+        if self.batch_ident_cb.lineEdit():
+            self.batch_ident_cb.lineEdit().setPlaceholderText("Keep existing...")
+            self.batch_ident_cb.lineEdit().returnPressed.connect(self._on_batch_return_pressed)
+        self.batch_ident_cb.setToolTip(
+            "Type or pick a new Identifier to apply to selected/all rows (leave blank to keep existing)."
+        )
+        batch_layout.addWidget(self.batch_ident_cb)
+
+        batch_layout.addWidget(QLabel("Version:"))
+        self.batch_ver_edit = QLineEdit()
+        self.batch_ver_edit.setPlaceholderText("e.g. v0001 or auto")
+        self.batch_ver_edit.setToolTip(
+            "Set an explicit Version (e.g. v0001 or 2 -> v0002), type 'auto' for the next version on disk,\n"
+            "or leave blank to keep existing (auto-increments if Identifier changes and Auto-Increment is on)."
+        )
+        self.batch_ver_edit.returnPressed.connect(self._on_batch_return_pressed)
+        batch_layout.addWidget(self.batch_ver_edit)
+
+        self.batch_apply_sel_btn = QPushButton("Apply to Selected (0)")
+        self.batch_apply_sel_btn.setObjectName("accent_btn")
+        self.batch_apply_sel_btn.setToolTip("Apply Identifier and/or Version to highlighted rows in the table")
+        self.batch_apply_sel_btn.clicked.connect(self._on_batch_apply_selected)
+        batch_layout.addWidget(self.batch_apply_sel_btn)
+
+        self.batch_apply_all_btn = QPushButton("Apply to All (0)")
+        self.batch_apply_all_btn.setToolTip("Apply Identifier and/or Version to every row currently in the batch")
+        self.batch_apply_all_btn.clicked.connect(self._on_batch_apply_all)
+        batch_layout.addWidget(self.batch_apply_all_btn)
+
+        self.batch_reset_btn = QPushButton("Reset")
+        self.batch_reset_btn.setToolTip(
+            "Restore default Identifier and Version for selected rows (or all rows if none are selected)"
+        )
+        self.batch_reset_btn.clicked.connect(self._on_batch_reset)
+        batch_layout.addWidget(self.batch_reset_btn)
+
+        batch_layout.addStretch()
+        layout.addWidget(self.batch_edit_bar)
+
         # Preview table
         self.table = QTableWidget()
         self.table.setColumnCount(9)
         self.table.setHorizontalHeaderLabels(
             ["Shot ID", "Identifier", "Version", "Track", "Clip Name", "Cut Frames", "Handles", "Destination", "Status"]
         )
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
         self.table.horizontalHeader().setStretchLastSection(False)
         self.table.horizontalHeader().setSectionResizeMode(7, QHeaderView.Stretch)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
@@ -920,6 +1048,9 @@ class ResolveExportDialog(QDialog):
             QAbstractItemView.DoubleClicked | QAbstractItemView.SelectedClicked | QAbstractItemView.EditKeyPressed
         )
         self.table.setAlternatingRowColors(True)
+        self.table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._on_table_context_menu)
+        self.table.itemSelectionChanged.connect(self._update_batch_edit_buttons)
         self.table.itemChanged.connect(self._on_table_item_changed)
         layout.addWidget(self.table, 1)
 
@@ -956,6 +1087,8 @@ class ResolveExportDialog(QDialog):
     def _on_mode_changed(self):
         self.export_mode = self.mode_cb.currentData() or "plate"
         self.shot_overrides.clear()
+        self.batch_ident_cb.setCurrentText("")
+        self.batch_ver_edit.clear()
         self._apply_mode_ui()
         self._on_analyze_timeline()
 
@@ -969,6 +1102,7 @@ class ResolveExportDialog(QDialog):
             self.start_btn.setText("2. Start Comp Render")
             self.start_btn.setObjectName("success_btn")
             self.comp_opts_bar.setVisible(True)
+            ident_presets = ["comp", "precomp", "slapcomp", "roto", "matte", "fx"]
         else:
             self.setWindowTitle(f"Export Plates from Resolve — {self.scope_label}")
             self.header_lbl.setText(
@@ -978,6 +1112,17 @@ class ResolveExportDialog(QDialog):
             self.start_btn.setText("2. Start Plate Export")
             self.start_btn.setObjectName("warn_btn")
             self.comp_opts_bar.setVisible(False)
+            ident_presets = ["plate", "bg", "fg", "cleanplate", "ref", "matte"]
+
+        cur_ident_txt = self.batch_ident_cb.currentText()
+        self.batch_ident_cb.blockSignals(True)
+        self.batch_ident_cb.clear()
+        for preset_ident in ident_presets:
+            self.batch_ident_cb.addItem(preset_ident)
+        self.batch_ident_cb.setCurrentIndex(-1)
+        self.batch_ident_cb.setCurrentText(cur_ident_txt)
+        self.batch_ident_cb.blockSignals(False)
+
         self.start_btn.style().unpolish(self.start_btn)
         self.start_btn.style().polish(self.start_btn)
 
@@ -1016,6 +1161,324 @@ class ResolveExportDialog(QDialog):
         self.shots = [s for s in self.shots if s.shot_id in remaining_shot_ids]
         self._render_table_from_analyzed_data()
 
+    @staticmethod
+    def _sanitize_identifier(raw: str) -> str:
+        text = str(raw or "").strip()
+        if not text:
+            return ""
+        text = re.sub(r'[<>:"/\\|?*]+', "_", text)
+        text = text.strip(" .")
+        return "" if text in ("", ".", "..") else text
+
+    @staticmethod
+    def _normalize_version(raw: str) -> str:
+        text = str(raw or "").strip()
+        if not text:
+            return DEFAULT_VERSION
+        m = re.match(r"^v?(\d+)$", text, re.IGNORECASE)
+        if m:
+            digits = m.group(1)
+            num = int(digits)
+            width = max(4, len(digits)) if num >= 10000 else 4
+            return f"v{num:0{width}d}"
+        if text[0] in ("v", "V"):
+            return f"v{text[1:]}"
+        return f"v{text}"
+
+    def _selected_row_indices(self) -> List[int]:
+        if not self.table.selectionModel():
+            return []
+        return sorted(
+            idx.row()
+            for idx in self.table.selectionModel().selectedRows()
+            if 0 <= idx.row() < len(self.analyzed_data)
+        )
+
+    def _update_batch_edit_buttons(self):
+        total = len(self.analyzed_data)
+        sel_count = len(self._selected_row_indices())
+        self.batch_apply_sel_btn.setText(f"Apply to Selected ({sel_count})")
+        self.batch_apply_sel_btn.setEnabled(sel_count > 0)
+        self.batch_apply_all_btn.setText(f"Apply to All ({total})")
+        self.batch_apply_all_btn.setEnabled(total > 0)
+        self.batch_reset_btn.setText(f"Reset Selected ({sel_count})" if sel_count > 0 else "Reset All")
+        self.batch_reset_btn.setEnabled(total > 0)
+
+    def _on_batch_return_pressed(self):
+        sel_rows = self._selected_row_indices()
+        if sel_rows:
+            self._on_batch_apply_selected()
+        elif self.analyzed_data:
+            self._on_batch_apply_all()
+
+    def _on_batch_apply_selected(self):
+        rows = self._selected_row_indices()
+        if not rows:
+            self.status_lbl.setText("Select one or more rows in the table to batch edit, or click 'Apply to All'.")
+            return
+        self._apply_batch_edit(
+            rows,
+            ident_text=self.batch_ident_cb.currentText(),
+            version_text=self.batch_ver_edit.text(),
+        )
+
+    def _on_batch_apply_all(self):
+        rows = list(range(len(self.analyzed_data)))
+        if not rows:
+            return
+        self._apply_batch_edit(
+            rows,
+            ident_text=self.batch_ident_cb.currentText(),
+            version_text=self.batch_ver_edit.text(),
+        )
+
+    def _on_batch_reset(self):
+        rows = self._selected_row_indices() or list(range(len(self.analyzed_data)))
+        if not rows:
+            return
+        self._reset_rows(rows)
+
+    def _find_duplicate_targets(self) -> int:
+        seen: Set[Tuple[str, str, str]] = set()
+        dups = 0
+        for info in self.analyzed_data:
+            key = (info["shot"].shot_id, info["ident"].lower(), info["version"].lower())
+            if key in seen:
+                dups += 1
+            else:
+                seen.add(key)
+        return dups
+
+    def _apply_batch_edit(
+        self,
+        rows: List[int],
+        ident_text: Optional[str] = None,
+        version_text: Optional[str] = None,
+        force_auto_version: bool = False,
+    ):
+        valid_rows = [r for r in rows if 0 <= r < len(self.analyzed_data)]
+        if not valid_rows:
+            return
+
+        ident_clean = self._sanitize_identifier(ident_text) if ident_text is not None else ""
+        ver_raw = str(version_text or "").strip()
+        if ver_raw.lower() == "auto":
+            force_auto_version = True
+            explicit_ver = ""
+        else:
+            explicit_ver = self._normalize_version(ver_raw) if ver_raw else ""
+
+        if not ident_clean and not explicit_ver and not force_auto_version:
+            self.status_lbl.setText("Enter an Identifier and/or Version in the Batch Edit bar before applying.")
+            return
+
+        auto_inc = self.auto_ver_chk.isChecked()
+        self._updating_table = True
+        self.table.setUpdatesEnabled(False)
+        self.table.blockSignals(True)
+        try:
+            for row in valid_rows:
+                shot_info = self.analyzed_data[row]
+                shot = shot_info["shot"]
+                unique_key = shot_info["unique_key"]
+
+                if ident_clean:
+                    eff_ident = ident_clean
+                    shot_info["ident"] = eff_ident
+                    self.shot_overrides.setdefault(unique_key, {})["ident"] = eff_ident
+                else:
+                    eff_ident = shot_info["ident"]
+
+                if explicit_ver:
+                    eff_ver = explicit_ver
+                    self.shot_overrides.setdefault(unique_key, {})["version"] = eff_ver
+                elif force_auto_version:
+                    eff_ver = self.hub.repo.get_next_media_version(
+                        self.hub.project, shot.shot_id, "media", eff_ident
+                    )
+                    if unique_key in self.shot_overrides:
+                        self.shot_overrides[unique_key].pop("version", None)
+                elif ident_clean and auto_inc:
+                    eff_ver = self.hub.repo.get_next_media_version(
+                        self.hub.project, shot.shot_id, "media", eff_ident
+                    )
+                    if unique_key in self.shot_overrides:
+                        self.shot_overrides[unique_key].pop("version", None)
+                else:
+                    eff_ver = shot_info["version"]
+
+                shot_info["version"] = eff_ver
+
+                out_dir, custom_prefix = self.hub.repo.get_plate_export_dir_and_name(
+                    self.hub.project, shot.shot_id, eff_ident, eff_ver
+                )
+                out_dir = out_dir or "-"
+                custom_name = custom_prefix if custom_prefix else f"{shot.shot_id}_{eff_ident}_{eff_ver}"
+                shot_info["out_dir"] = out_dir
+                shot_info["custom_name"] = custom_name
+
+                ident_item = self.table.item(row, 1)
+                if ident_item:
+                    ident_item.setText(eff_ident)
+                ver_item = self.table.item(row, 2)
+                if ver_item:
+                    ver_item.setText(eff_ver)
+                dest_item = self.table.item(row, 7)
+                if dest_item:
+                    dest_item.setText(out_dir)
+                    dest_item.setToolTip(out_dir)
+
+            self.table.resizeColumnToContents(1)
+            self.table.resizeColumnToContents(2)
+        finally:
+            self.table.blockSignals(False)
+            self.table.setUpdatesEnabled(True)
+            self._updating_table = False
+
+        changes = []
+        if ident_clean:
+            changes.append(f"Identifier -> '{ident_clean}'")
+        if explicit_ver:
+            changes.append(f"Version -> '{explicit_ver}'")
+        elif force_auto_version or (ident_clean and auto_inc):
+            changes.append("Version -> Auto-Increment")
+        summary = f"Batch updated {len(valid_rows)} row(s): {', '.join(changes)}."
+        dup_count = self._find_duplicate_targets()
+        if dup_count > 0:
+            summary += f" Warning: {dup_count} duplicate Shot/Identifier/Version output(s) detected."
+        self.status_lbl.setText(summary)
+
+    def _reset_rows(self, rows: List[int]):
+        valid_rows = [r for r in rows if 0 <= r < len(self.analyzed_data)]
+        if not valid_rows:
+            return
+        auto_inc = self.auto_ver_chk.isChecked()
+        fallback_ident = DEFAULT_COMP_IDENTIFIER if self.is_comp_mode else DEFAULT_PLATE_IDENTIFIER
+
+        self._updating_table = True
+        self.table.setUpdatesEnabled(False)
+        self.table.blockSignals(True)
+        try:
+            for row in valid_rows:
+                shot_info = self.analyzed_data[row]
+                shot = shot_info["shot"]
+                unique_key = shot_info["unique_key"]
+                self.shot_overrides.pop(unique_key, None)
+                self.shot_overrides.pop(shot.shot_id, None)
+
+                eff_ident = shot_info.get("default_ident") or fallback_ident
+                if auto_inc:
+                    eff_ver = self.hub.repo.get_next_media_version(
+                        self.hub.project, shot.shot_id, "media", eff_ident
+                    )
+                else:
+                    eff_ver = DEFAULT_VERSION
+
+                out_dir, custom_prefix = self.hub.repo.get_plate_export_dir_and_name(
+                    self.hub.project, shot.shot_id, eff_ident, eff_ver
+                )
+                out_dir = out_dir or "-"
+                custom_name = custom_prefix if custom_prefix else f"{shot.shot_id}_{eff_ident}_{eff_ver}"
+
+                shot_info["ident"] = eff_ident
+                shot_info["version"] = eff_ver
+                shot_info["out_dir"] = out_dir
+                shot_info["custom_name"] = custom_name
+
+                ident_item = self.table.item(row, 1)
+                if ident_item:
+                    ident_item.setText(eff_ident)
+                ver_item = self.table.item(row, 2)
+                if ver_item:
+                    ver_item.setText(eff_ver)
+                dest_item = self.table.item(row, 7)
+                if dest_item:
+                    dest_item.setText(out_dir)
+                    dest_item.setToolTip(out_dir)
+
+            self.table.resizeColumnToContents(1)
+            self.table.resizeColumnToContents(2)
+        finally:
+            self.table.blockSignals(False)
+            self.table.setUpdatesEnabled(True)
+            self._updating_table = False
+
+        self.status_lbl.setText(f"Reset Identifier & Version to defaults for {len(valid_rows)} row(s).")
+
+    def _prompt_batch_text(
+        self,
+        title: str,
+        label: str,
+        initial: str = "",
+        choices: Optional[List[str]] = None,
+    ) -> Tuple[str, bool]:
+        dlg = QInputDialog(self)
+        dlg.setWindowTitle(title)
+        dlg.setLabelText(label)
+        dlg.setStyleSheet(get_active_stylesheet())
+        if choices:
+            dlg.setComboBoxEditable(True)
+            items = list(choices)
+            if initial and initial not in items:
+                items.insert(0, initial)
+            dlg.setComboBoxItems(items)
+            dlg.setTextValue(initial)
+        else:
+            dlg.setTextValue(initial)
+        ok = dlg.exec_() == QDialog.Accepted
+        return dlg.textValue(), ok
+
+    def _on_table_context_menu(self, pos):
+        index = self.table.indexAt(pos)
+        if not index.isValid():
+            return
+        clicked_row = index.row()
+        rows = self._selected_row_indices()
+        if clicked_row not in rows:
+            self.table.selectRow(clicked_row)
+            rows = [clicked_row]
+        if not rows:
+            return
+
+        count = len(rows)
+        first_info = self.analyzed_data[rows[0]]
+
+        menu = QMenu(self)
+        menu.setStyleSheet(get_active_stylesheet())
+
+        act_ident = menu.addAction(f"Set Identifier for Selected ({count})...")
+        act_ver = menu.addAction(f"Set Version for Selected ({count})...")
+        act_auto_ver = menu.addAction(f"Auto-Increment Version for Selected ({count})")
+        menu.addSeparator()
+        act_reset = menu.addAction(f"Reset Identifier && Version for Selected ({count})")
+        act_remove = menu.addAction(f"Remove Selected from Batch ({count})")
+
+        chosen = menu.exec_(self.table.viewport().mapToGlobal(pos))
+        if chosen == act_ident:
+            presets = [self.batch_ident_cb.itemText(i) for i in range(self.batch_ident_cb.count())]
+            val, ok = self._prompt_batch_text(
+                "Batch Set Identifier",
+                f"New Identifier for {count} selected row(s):",
+                initial=first_info.get("ident", ""),
+                choices=presets,
+            )
+            if ok and val.strip():
+                self._apply_batch_edit(rows, ident_text=val)
+        elif chosen == act_ver:
+            val, ok = self._prompt_batch_text(
+                "Batch Set Version",
+                f"New Version for {count} selected row(s) (e.g. v0001, 2, or auto):",
+                initial=first_info.get("version", DEFAULT_VERSION),
+            )
+            if ok and val.strip():
+                self._apply_batch_edit(rows, version_text=val)
+        elif chosen == act_auto_ver:
+            self._apply_batch_edit(rows, force_auto_version=True)
+        elif chosen == act_reset:
+            self._reset_rows(rows)
+        elif chosen == act_remove:
+            self._on_remove_selected()
+
     def _on_table_item_changed(self, item: QTableWidgetItem):
         if self._updating_table:
             return
@@ -1028,32 +1491,41 @@ class ResolveExportDialog(QDialog):
         shot = shot_info["shot"]
         unique_key = shot_info["unique_key"]
         new_val = item.text().strip()
+        fallback_ident = DEFAULT_COMP_IDENTIFIER if self.is_comp_mode else DEFAULT_PLATE_IDENTIFIER
 
         if col == 1:
-            eff_ident = new_val or shot_info["ident"] or DEFAULT_PLATE_IDENTIFIER
+            eff_ident = self._sanitize_identifier(new_val) or shot_info["ident"] or fallback_ident
             shot_info["ident"] = eff_ident
-            if self.auto_ver_chk.isChecked():
-                eff_ver = self.hub.repo.get_next_media_version(self.hub.project, shot.shot_id, "media", eff_ident)
-                shot_info["version"] = eff_ver
-                self._updating_table = True
-                ver_item = self.table.item(row, 2)
-                if ver_item:
-                    ver_item.setText(eff_ver)
+            self.shot_overrides.setdefault(unique_key, {})["ident"] = eff_ident
+            self._updating_table = True
+            try:
+                item.setText(eff_ident)
+                if self.auto_ver_chk.isChecked():
+                    eff_ver = self.hub.repo.get_next_media_version(self.hub.project, shot.shot_id, "media", eff_ident)
+                    shot_info["version"] = eff_ver
+                    self.shot_overrides[unique_key].pop("version", None)
+                    ver_item = self.table.item(row, 2)
+                    if ver_item:
+                        ver_item.setText(eff_ver)
+                else:
+                    eff_ver = shot_info["version"]
+            finally:
                 self._updating_table = False
-            else:
-                eff_ver = shot_info["version"]
         else:
             eff_ident = shot_info["ident"]
-            eff_ver = new_val or DEFAULT_VERSION
-            if not eff_ver.startswith("v"):
-                eff_ver = f"v{eff_ver}"
+            if new_val.lower() == "auto":
+                eff_ver = self.hub.repo.get_next_media_version(self.hub.project, shot.shot_id, "media", eff_ident)
+                if unique_key in self.shot_overrides:
+                    self.shot_overrides[unique_key].pop("version", None)
+            else:
+                eff_ver = self._normalize_version(new_val)
+                self.shot_overrides.setdefault(unique_key, {})["version"] = eff_ver
             shot_info["version"] = eff_ver
             self._updating_table = True
-            item.setText(eff_ver)
-            self._updating_table = False
-
-        self.shot_overrides.setdefault(unique_key, {})["ident"] = eff_ident
-        self.shot_overrides[unique_key]["version"] = eff_ver
+            try:
+                item.setText(eff_ver)
+            finally:
+                self._updating_table = False
 
         out_dir, custom_prefix = self.hub.repo.get_plate_export_dir_and_name(
             self.hub.project, shot.shot_id, eff_ident, eff_ver
@@ -1064,14 +1536,19 @@ class ResolveExportDialog(QDialog):
         shot_info["custom_name"] = custom_name
 
         self._updating_table = True
-        dest_item = self.table.item(row, 7)
-        if dest_item:
-            dest_item.setText(out_dir)
-        self._updating_table = False
+        try:
+            dest_item = self.table.item(row, 7)
+            if dest_item:
+                dest_item.setText(out_dir)
+                dest_item.setToolTip(out_dir)
+        finally:
+            self._updating_table = False
 
     def _on_analyze_timeline(self):
         r_proj = get_current_project(self.hub.resolve)
         curr_tl = r_proj.GetCurrentTimeline() if r_proj else None
+        tl_map = build_timeline_map(r_proj) if r_proj else {}
+        tl_snap_cache: Dict[str, Tuple[Any, float, List[Tuple[int, List[Tuple[str, int, int, Any]]]]]] = {}
         auto_inc = self.auto_ver_chk.isChecked()
         comp_mode = self.is_comp_mode
 
@@ -1079,10 +1556,23 @@ class ResolveExportDialog(QDialog):
 
         for shot in self.shots:
             tl_name = self.hub.get_shot_timeline_name(shot)
-            tl = (get_timeline_by_name(r_proj, tl_name) if r_proj else None) or curr_tl
-            fps = get_timeline_fps(tl) if tl else (self.hub.project.fps if self.hub.project else 24.0)
+            if tl_name:
+                tl = tl_map.get(tl_name)
+                tl_key = tl_name
+            else:
+                tl = curr_tl
+                tl_key = (tl.GetName() if tl and hasattr(tl, "GetName") else "") or "__current__"
+            if tl:
+                cached = tl_snap_cache.get(tl_key)
+                if cached is None:
+                    cached = (tl, get_timeline_fps(tl), snapshot_timeline_video_clips(tl))
+                    tl_snap_cache[tl_key] = cached
+                _, fps, tracks_snap = cached
+                shot_clips = find_shot_clips_in_snapshot(tracks_snap, shot, fps)
+            else:
+                fps = self.hub.project.fps if self.hub.project else 24.0
+                shot_clips = []
             cut_start_f = timecode_to_frame(shot.start_tc, fps) if shot.start_tc else -1
-            shot_clips = find_shot_clips_on_timeline(tl, shot, fps) if tl else []
 
             if comp_mode:
                 _, primary_item = shot_clips[0] if shot_clips else (0, None)
@@ -1106,7 +1596,10 @@ class ResolveExportDialog(QDialog):
                 custom_name = custom_prefix if custom_prefix else f"{shot.shot_id}_{eff_ident}_{eff_ver}"
 
                 has_valid_range = (primary_item is not None) or (cut_start_f >= 0 and shot.duration_int > 0)
-                status = "Ready" if has_valid_range else "Clip Not Found"
+                if tl_name and tl is None:
+                    status = f"Timeline Not Found ({tl_name})"
+                else:
+                    status = "Ready" if has_valid_range else "Clip Not Found"
                 clip_name = (
                     f"[Timeline Composite: {len(shot_clips)} layer(s)]"
                     if len(shot_clips) > 1
@@ -1128,6 +1621,7 @@ class ResolveExportDialog(QDialog):
                         "unique_key": unique_key,
                         "timeline": tl,
                         "fps": fps,
+                        "default_ident": DEFAULT_COMP_IDENTIFIER,
                         "ident": eff_ident,
                         "version": eff_ver,
                         "out_dir": out_dir,
@@ -1170,7 +1664,10 @@ class ResolveExportDialog(QDialog):
                     out_dir = out_dir or "-"
                     custom_name = custom_prefix if custom_prefix else f"{shot.shot_id}_{eff_ident}_{eff_ver}"
 
-                    status = "Ready" if found_item else "Clip Not Found"
+                    if tl_name and tl is None:
+                        status = f"Timeline Not Found ({tl_name})"
+                    else:
+                        status = "Ready" if found_item else "Clip Not Found"
                     clip_name = found_item.GetName() if found_item else shot.name
                     try:
                         dur_frames = int(found_item.GetDuration()) if found_item else (shot.duration_int or 0)
@@ -1187,6 +1684,7 @@ class ResolveExportDialog(QDialog):
                             "unique_key": unique_key,
                             "timeline": tl,
                             "fps": fps,
+                            "default_ident": default_ident,
                             "ident": eff_ident,
                             "version": eff_ver,
                             "out_dir": out_dir,
@@ -1204,6 +1702,8 @@ class ResolveExportDialog(QDialog):
 
     def _render_table_from_analyzed_data(self):
         self._updating_table = True
+        self.table.setUpdatesEnabled(False)
+        self.table.blockSignals(True)
         try:
             self.table.setRowCount(len(self.analyzed_data))
             ready_count = 0
@@ -1245,6 +1745,8 @@ class ResolveExportDialog(QDialog):
                 ):
                     it = QTableWidgetItem(str(txt))
                     it.setFlags(Qt.ItemIsSelectable | Qt.ItemIsEnabled)
+                    if c_idx == 7:
+                        it.setToolTip(str(txt))
                     self.table.setItem(r, c_idx, it)
 
                 st_item = QTableWidgetItem(status)
@@ -1252,14 +1754,21 @@ class ResolveExportDialog(QDialog):
                 st_item.setForeground(QColor("#4DAB9A") if status == "Ready" else QColor("#FF7369"))
                 self.table.setItem(r, 8, st_item)
 
+            if self.analyzed_data:
+                for col_i in (0, 1, 2, 3, 4, 5, 6, 8):
+                    self.table.resizeColumnToContents(col_i)
+
             item_word = "comp(s)" if self.is_comp_mode else "plate(s)"
             self.count_lbl.setText(f"{len(self.analyzed_data)} {item_word} in batch ({ready_count} ready)")
             self.status_lbl.setText(
                 f"Analysis complete: {ready_count} of {len(self.analyzed_data)} {item_word} ready. "
-                "Double-click Identifier or Version in any row to customize."
+                "Use the Batch Edit bar, right-click selected rows, or double-click any cell to edit Identifier/Version."
             )
         finally:
+            self.table.blockSignals(False)
+            self.table.setUpdatesEnabled(True)
             self._updating_table = False
+            self._update_batch_edit_buttons()
 
     def _on_start_export(self):
         if not self.analyzed_data:
@@ -1282,6 +1791,7 @@ class ResolveExportDialog(QDialog):
         self.start_btn.setEnabled(False)
         self.analyze_btn.setEnabled(False)
         self.remove_btn.setEnabled(False)
+        self.batch_edit_bar.setEnabled(False)
         self.progress_bar.setVisible(True)
         self.progress_bar.setRange(0, len(ready_items))
         self.progress_bar.setValue(0)
@@ -1375,11 +1885,16 @@ class ResolveExportDialog(QDialog):
             for c in clips_to_render:
                 s_rec = c["shot"]
                 if s_rec.shot_id not in done_thumbs:
+                    rendered_tl_name = (
+                        c["timeline"].GetName()
+                        if c.get("timeline") and hasattr(c["timeline"], "GetName")
+                        else self.hub.get_shot_timeline_name(s_rec)
+                    )
                     capture_shot_thumbnail_to_vfx(
                         self.hub.resolve,
                         self.hub.project,
                         s_rec,
-                        timeline_name=self.hub.get_shot_timeline_name(s_rec),
+                        timeline_name=rendered_tl_name,
                         resolve_project=r_proj,
                     )
                     done_thumbs.add(s_rec.shot_id)
@@ -1390,12 +1905,24 @@ class ResolveExportDialog(QDialog):
 
 
 # =============================================================================
-# 4. RESOLVE LOAD COMPS DIALOG
+# 4. RESOLVE LOAD ASSETS DIALOG
 # =============================================================================
 
 
+def _asset_sort_key(category: str, identifier: str) -> Tuple[int, str]:
+    cat_low = (category or "media").strip().lower()
+    ident_low = (identifier or "").strip().lower()
+    if cat_low == "media":
+        if ident_low == DEFAULT_COMP_IDENTIFIER.lower():
+            return (0, ident_low)
+        if not ident_low.startswith("plate"):
+            return (1, ident_low)
+        return (2, ident_low)
+    return (3, ident_low)
+
+
 class ResolveLoadCompsDialog(QDialog):
-    """Dialog for loading rendered VFX comps onto the DaVinci Resolve timeline with handle trimming."""
+    """Dialog for loading any playable shot asset (comps, plates, mattes, previews, assets) onto Resolve timelines."""
 
     def __init__(self, parent, hub, target_shots: List[Shot], scope_label: str = "All Shots"):
         super().__init__(parent)
@@ -1403,90 +1930,232 @@ class ResolveLoadCompsDialog(QDialog):
         self.shots = list(target_shots)
         self.scope_label = scope_label
         self._updating_combos = False
+        self._updating_table = False
+        self._entries: List[Dict[str, Any]] = []
+        self._visible_indices: List[int] = []
 
-        self.setWindowTitle(f"Load Comps to Timeline — {scope_label}")
+        self.setWindowTitle(f"Load Assets to Timeline — {scope_label}")
         self.setWindowIcon(get_app_icon())
         self.setStyleSheet(get_active_stylesheet())
-        self.resize(1020, 620)
+        self.resize(1140, 640)
 
-        self.hub.scan_vfx_for_shots()
+        self.hub.scan_vfx_for_shots([s.shot_id for s in self.shots])
 
-        ident_options = [DEFAULT_COMP_IDENTIFIER]
-        for p_state in self.hub.vfx_shot_state.values():
-            for ident in p_state.get("renders_by_id", {}).keys():
-                if ident not in ident_options:
-                    ident_options.append(ident)
-        self.ident_options = ident_options
-
-        track_options = ["Auto Top Track (Create if needed)"]
         r_proj = get_current_project(self.hub.resolve)
-        tl = r_proj.GetCurrentTimeline() if r_proj else None
-        if tl:
-            t_count = int(tl.GetTrackCount("video") or 0)
+        curr_tl = r_proj.GetCurrentTimeline() if r_proj else None
+        tl_map = build_timeline_map(r_proj) if r_proj else {}
+        tl_index_cache: Dict[str, Tuple[float, Optional[TimelineCompIndex]]] = {}
+
+        def _get_tl_fps_and_index(tl_name: str) -> Tuple[float, Optional[TimelineCompIndex]]:
+            tl_clean = str(tl_name or "").strip()
+            fallback_fps = float(self.hub.project.fps or 24.0) if self.hub.project else 24.0
+            if tl_clean:
+                tl_obj = tl_map.get(tl_clean)
+                if not tl_obj:
+                    return fallback_fps, None
+                cache_key = tl_clean
+            else:
+                tl_obj = curr_tl
+                if not tl_obj:
+                    return fallback_fps, None
+                cache_key = (tl_obj.GetName() if hasattr(tl_obj, "GetName") else "") or "__current__"
+            cached = tl_index_cache.get(cache_key)
+            if cached is None:
+                cached = (get_timeline_fps(tl_obj), TimelineCompIndex(tl_obj))
+                tl_index_cache[cache_key] = cached
+            return cached
+
+        comp_json = self.hub.project.comp_versions if self.hub.project else {}
+        filter_keys_map: Dict[str, Tuple[int, str]] = {}
+
+        for shot in self.shots:
+            p_state = self.hub.vfx_shot_state.get(shot.shot_id, {})
+            playable_assets: Dict[Tuple[str, str], List[MediaItem]] = p_state.get("playable_assets") or {}
+            if not playable_assets and p_state.get("renders_by_id"):
+                playable_assets = {
+                    ("media", ident): vers
+                    for ident, vers in p_state.get("renders_by_id", {}).items()
+                    if vers
+                }
+
+            tl_name = self.hub.get_shot_timeline_name(shot)
+            fps, comp_index = _get_tl_fps_and_index(tl_name)
+            cut_start_f = timecode_to_frame(shot.start_tc, fps) if shot.start_tc else 0
+
+            pref_comp_ident = p_state.get("identifier", DEFAULT_COMP_IDENTIFIER)
+            has_pref_comp = pref_comp_ident in (p_state.get("renders_by_id") or {})
+            shot_cfg = comp_json.get(shot.shot_id, {}) if isinstance(comp_json, dict) else {}
+
+            sorted_keys = sorted(playable_assets.keys(), key=lambda pair: _asset_sort_key(pair[0], pair[1]))
+            shot_entries_start = len(self._entries)
+            any_checked_for_shot = False
+
+            for cat, ident in sorted_keys:
+                versions = playable_assets.get((cat, ident)) or []
+                if not versions:
+                    continue
+
+                latest_item = versions[-1]
+                selected_item = latest_item
+                ver_mode = "latest"
+                if cat == "media" and isinstance(shot_cfg, dict):
+                    ident_cfg = shot_cfg.get(ident)
+                    if isinstance(ident_cfg, dict) and ident_cfg.get("mode") == "manual":
+                        saved_ver = ident_cfg.get("published_version", "")
+                        v_match = next((v for v in versions if v.version == saved_ver), None)
+                        if v_match is not None:
+                            selected_item = v_match
+                            ver_mode = "manual"
+
+                tl_ver, existing_trk = (
+                    comp_index.find_asset_version(cut_start_f, shot.seq, shot.shot, ident)
+                    if comp_index is not None
+                    else ("", -1)
+                )
+
+                is_default_checked = bool(cat == "media" and has_pref_comp and ident == pref_comp_ident)
+                if is_default_checked:
+                    any_checked_for_shot = True
+
+                filter_key = ident if cat == "media" else f"[assets] {ident}"
+                sort_k = _asset_sort_key(cat, ident)
+                if filter_key not in filter_keys_map or sort_k < filter_keys_map[filter_key]:
+                    filter_keys_map[filter_key] = sort_k
+
+                self._entries.append(
+                    {
+                        "shot": shot,
+                        "category": cat,
+                        "identifier": ident,
+                        "versions": versions,
+                        "selected_item": selected_item,
+                        "mode": ver_mode,
+                        "tl_ver": tl_ver or "",
+                        "existing_trk": existing_trk,
+                        "checked": is_default_checked,
+                        "has_media": True,
+                        "filter_key": filter_key,
+                    }
+                )
+
+            if len(self._entries) == shot_entries_start:
+                self._entries.append(
+                    {
+                        "shot": shot,
+                        "category": "-",
+                        "identifier": "-",
+                        "versions": [],
+                        "selected_item": None,
+                        "mode": "latest",
+                        "tl_ver": "",
+                        "existing_trk": -1,
+                        "checked": False,
+                        "has_media": False,
+                        "filter_key": "",
+                    }
+                )
+            elif len(self.shots) == 1 and not any_checked_for_shot:
+                self._entries[shot_entries_start]["checked"] = True
+
+        ordered_filter_keys = [
+            fk for fk, _ in sorted(filter_keys_map.items(), key=lambda kv: kv[1])
+        ]
+
+        track_options = [
+            "Auto Top Track (Create if needed)",
+            "New Top Track (Create New)",
+        ]
+        if curr_tl:
+            t_count = int(curr_tl.GetTrackCount("video") or 0)
             for idx in range(t_count, 0, -1):
-                t_name = tl.GetTrackName("video", idx) or f"Video {idx}"
+                t_name = curr_tl.GetTrackName("video", idx) or f"Video {idx}"
                 track_options.append(f"V{idx} ({t_name})")
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 16, 16, 16)
         layout.setSpacing(10)
 
-        header_lbl = QLabel(f"LOAD VFX COMPS TO TIMELINE ({scope_label.upper()} — {len(self.shots)} SHOTS)")
+        header_lbl = QLabel(f"LOAD SHOT ASSETS TO TIMELINE ({scope_label.upper()} — {len(self.shots)} SHOTS)")
         header_lbl.setStyleSheet("font-weight: bold; font-size: 13px; color: #529CCA;")
         layout.addWidget(header_lbl)
 
-        # Top controls
-        top_bar = QHBoxLayout()
-        top_bar.setSpacing(10)
+        # Row 1: Filter & Selection bar
+        filter_bar = QHBoxLayout()
+        filter_bar.setSpacing(10)
 
-        top_bar.addWidget(QLabel("Default Identifier:"))
-        self.default_ident_cb = QComboBox()
-        for ident in ident_options:
-            self.default_ident_cb.addItem(ident)
-        top_bar.addWidget(self.default_ident_cb)
+        filter_bar.addWidget(QLabel("Asset Filter:"))
+        self.filter_ident_cb = QComboBox()
+        self.filter_ident_cb.addItem("All Assets")
+        for fk in ordered_filter_keys:
+            self.filter_ident_cb.addItem(fk)
+        self.filter_ident_cb.currentIndexChanged.connect(self._populate_table)
+        filter_bar.addWidget(self.filter_ident_cb)
 
-        apply_all_btn = QPushButton("Apply to All")
-        apply_all_btn.clicked.connect(self._on_apply_ident_all)
-        top_bar.addWidget(apply_all_btn)
+        filter_bar.addWidget(QLabel("Search:"))
+        self.search_edit = QLineEdit()
+        self.search_edit.setPlaceholderText("Filter shot, asset, or file...")
+        self.search_edit.textChanged.connect(self._populate_table)
+        filter_bar.addWidget(self.search_edit, 1)
 
-        top_bar.addWidget(QLabel("Target Track:"))
+        check_vis_btn = QPushButton("Check Visible")
+        check_vis_btn.clicked.connect(self._on_check_visible)
+        filter_bar.addWidget(check_vis_btn)
+
+        uncheck_all_btn = QPushButton("Uncheck All")
+        uncheck_all_btn.clicked.connect(self._on_uncheck_all)
+        filter_bar.addWidget(uncheck_all_btn)
+
+        layout.addLayout(filter_bar)
+
+        # Row 2: Placement bar
+        place_bar = QHBoxLayout()
+        place_bar.setSpacing(10)
+
+        place_bar.addWidget(QLabel("Target Track:"))
         self.track_cb = QComboBox()
         for topt in track_options:
             self.track_cb.addItem(topt)
-        top_bar.addWidget(self.track_cb)
+        place_bar.addWidget(self.track_cb)
 
         self.trim_chk = QCheckBox("Trim Handles on Timeline")
         self.trim_chk.setChecked(True)
-        top_bar.addWidget(self.trim_chk)
+        place_bar.addWidget(self.trim_chk)
 
-        top_bar.addStretch()
-        layout.addLayout(top_bar)
+        place_bar.addStretch()
+        layout.addLayout(place_bar)
 
         # Table
         self.table = QTableWidget()
-        self.table.setColumnCount(8)
+        self.table.setColumnCount(9)
         self.table.setHorizontalHeaderLabels(
-            ["Shot ID", "Clip Name", "Cut Frames", "Handles", "Identifier", "Timeline Ver", "Selected Version", "Render File"]
+            [
+                "Load",
+                "Shot ID",
+                "Category",
+                "Asset",
+                "Cut / Handles",
+                "Timeline Ver",
+                "Selected Version",
+                "Range",
+                "Media File",
+            ]
         )
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
         self.table.horizontalHeader().setStretchLastSection(True)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setAlternatingRowColors(True)
         self.table.itemSelectionChanged.connect(self._refresh_override_combos)
+        self.table.itemChanged.connect(self._on_table_item_changed)
+        self.table.cellDoubleClicked.connect(self._on_cell_double_clicked)
         layout.addWidget(self.table, 1)
 
-        # Per-shot override bar
+        # Bottom Version Override bar
         override_box = QHBoxLayout()
         override_box.setSpacing(10)
 
-        self.override_lbl = QLabel("Selected Shot Override:")
+        self.override_lbl = QLabel("Selected Row Version:")
         self.override_lbl.setStyleSheet("font-weight: bold; color: #FFA344;")
         override_box.addWidget(self.override_lbl)
-
-        override_box.addWidget(QLabel("Identifier:"))
-        self.shot_ident_cb = QComboBox()
-        self.shot_ident_cb.currentIndexChanged.connect(self._on_shot_ident_changed)
-        override_box.addWidget(self.shot_ident_cb)
 
         override_box.addWidget(QLabel("Version:"))
         self.shot_ver_cb = QComboBox()
@@ -1496,14 +2165,14 @@ class ResolveLoadCompsDialog(QDialog):
         override_box.addStretch()
         layout.addLayout(override_box)
 
-        self.summary_lbl = QLabel("Select row(s) above to override Identifier or Version per shot.")
+        self.summary_lbl = QLabel("Check asset(s) to load onto the Resolve timeline.")
         self.summary_lbl.setStyleSheet("color: #9B9A97;")
         layout.addWidget(self.summary_lbl)
 
         btn_box = QHBoxLayout()
         btn_box.addStretch()
 
-        self.load_btn = QPushButton("Load / Update Comps to Timeline")
+        self.load_btn = QPushButton("Load 0 Asset(s) to Timeline")
         self.load_btn.setObjectName("success_btn")
         self.load_btn.clicked.connect(self._on_execute_load)
         btn_box.addWidget(self.load_btn)
@@ -1516,199 +2185,353 @@ class ResolveLoadCompsDialog(QDialog):
         self._populate_table()
         self._refresh_override_combos()
 
-    def _format_row_fields(self, shot: Shot) -> Tuple[str, str, str, str]:
-        p_state = self.hub.vfx_shot_state.get(shot.shot_id, {})
-        ident = p_state.get("identifier", DEFAULT_COMP_IDENTIFIER)
-        tl_ver = p_state.get("tl_comp", "None") or "None"
-        versions: List[MediaItem] = p_state.get("versions", [])
-        sel_item: Optional[MediaItem] = p_state.get("selected_item")
-        mode = p_state.get("mode", "latest")
+    @staticmethod
+    def _format_entry_fields(entry: Dict[str, Any]) -> Tuple[str, str, str, str, str, str]:
+        shot: Shot = entry["shot"]
+        cut_handles = f"{shot.duration_int}f (+/- {shot.handles_int}f)"
+        tl_ver = entry.get("tl_ver") or "None"
+        versions: List[MediaItem] = entry.get("versions", [])
+        sel_item: Optional[MediaItem] = entry.get("selected_item")
+        mode = entry.get("mode", "latest")
         if sel_item and versions:
             latest_v = versions[-1].version
             if mode == "manual":
                 sel_ver_str = f"{sel_item.version} (Selected, Latest: {latest_v})"
             else:
                 sel_ver_str = f"Latest ({sel_item.version})"
+            range_str = sel_item.range_display
             file_str = sel_item.display_file or os.path.basename(sel_item.first_file_path)
         else:
-            sel_ver_str = "No Renders Found"
+            sel_ver_str = "No Assets Found"
+            range_str = "-"
             file_str = "-"
-        return ident, tl_ver, sel_ver_str, file_str
+        return cut_handles, tl_ver, sel_ver_str, range_str, file_str, entry.get("category", "-")
+
+    def _entry_matches_filters(self, entry: Dict[str, Any]) -> bool:
+        ident_filter = self.filter_ident_cb.currentText()
+        if ident_filter and ident_filter != "All Assets":
+            if entry.get("filter_key") != ident_filter:
+                return False
+        q = self.search_edit.text().strip().lower()
+        if q:
+            shot: Shot = entry["shot"]
+            sel_item: Optional[MediaItem] = entry.get("selected_item")
+            file_str = (
+                (sel_item.display_file or os.path.basename(sel_item.first_file_path))
+                if sel_item
+                else ""
+            )
+            haystack = (
+                f"{shot.shot_id} {shot.name} {entry.get('category', '')} "
+                f"{entry.get('identifier', '')} {file_str}"
+            ).lower()
+            if q not in haystack:
+                return False
+        return True
+
+    def _apply_row_colors(
+        self,
+        cat_item: QTableWidgetItem,
+        asset_item: QTableWidgetItem,
+        tl_item: QTableWidgetItem,
+        entry: Dict[str, Any],
+    ) -> None:
+        cat = (entry.get("category") or "").lower()
+        ident = (entry.get("identifier") or "").lower()
+        if not entry.get("has_media"):
+            muted = QColor("#9B9A97")
+            cat_item.setForeground(muted)
+            asset_item.setForeground(muted)
+        elif cat == "assets":
+            col = QColor("#C678DD")
+            cat_item.setForeground(col)
+            asset_item.setForeground(col)
+        elif ident == DEFAULT_COMP_IDENTIFIER.lower():
+            col = QColor("#529CCA")
+            cat_item.setForeground(col)
+            asset_item.setForeground(col)
+        elif ident.startswith("plate"):
+            col = QColor("#E5C07B")
+            cat_item.setForeground(col)
+            asset_item.setForeground(col)
+        else:
+            col = QColor("#61AFEF")
+            cat_item.setForeground(col)
+            asset_item.setForeground(col)
+
+        tl_ver = entry.get("tl_ver") or ""
+        sel_item: Optional[MediaItem] = entry.get("selected_item")
+        if not tl_ver:
+            tl_item.setForeground(QColor("#9B9A97"))
+        elif sel_item and tl_ver.lower() == sel_item.version.lower():
+            tl_item.setForeground(QColor("#4DAB9A"))
+        else:
+            tl_item.setForeground(QColor("#FFA344"))
 
     def _populate_table(self):
-        self.table.setRowCount(len(self.shots))
-        ready_count = 0
-        for r, shot in enumerate(self.shots):
-            ident, tl_ver, sel_ver_str, file_str = self._format_row_fields(shot)
-            if sel_ver_str != "No Renders Found":
-                ready_count += 1
-            for c_idx, val in enumerate(
-                (shot.shot_id, shot.name, f"{shot.duration_int}f", f"+/- {shot.handles_int}f", ident, tl_ver, sel_ver_str, file_str)
-            ):
-                it = QTableWidgetItem(str(val))
-                it.setFlags(Qt.ItemIsSelectable | Qt.ItemIsEnabled)
-                self.table.setItem(r, c_idx, it)
+        self._visible_indices = [
+            idx for idx, entry in enumerate(self._entries) if self._entry_matches_filters(entry)
+        ]
 
+        self._updating_table = True
+        self.table.setUpdatesEnabled(False)
+        self.table.blockSignals(True)
+        try:
+            self.table.setRowCount(len(self._visible_indices))
+            for r, entry_idx in enumerate(self._visible_indices):
+                entry = self._entries[entry_idx]
+                shot: Shot = entry["shot"]
+                cut_handles, tl_ver, sel_ver_str, range_str, file_str, cat = self._format_entry_fields(entry)
+
+                chk_item = QTableWidgetItem()
+                chk_item.setData(Qt.UserRole, entry_idx)
+                if entry["has_media"]:
+                    chk_item.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                    chk_item.setCheckState(Qt.Checked if entry["checked"] else Qt.Unchecked)
+                else:
+                    chk_item.setFlags(Qt.ItemIsSelectable)
+                    chk_item.setCheckState(Qt.Unchecked)
+                self.table.setItem(r, 0, chk_item)
+
+                row_items: List[QTableWidgetItem] = []
+                for c_idx, val in enumerate(
+                    (shot.shot_id, cat, entry["identifier"], cut_handles, tl_ver, sel_ver_str, range_str, file_str),
+                    start=1,
+                ):
+                    it = QTableWidgetItem(str(val))
+                    it.setFlags(Qt.ItemIsSelectable | Qt.ItemIsEnabled)
+                    self.table.setItem(r, c_idx, it)
+                    row_items.append(it)
+
+                self._apply_row_colors(row_items[1], row_items[2], row_items[4], entry)
+
+            if self._visible_indices:
+                self.table.resizeColumnsToContents()
+        finally:
+            self.table.blockSignals(False)
+            self.table.setUpdatesEnabled(True)
+            self._updating_table = False
+
+        self._update_summary_and_button()
+        self._refresh_override_combos()
+
+    def _update_summary_and_button(self):
+        total_playable = sum(1 for e in self._entries if e["has_media"])
+        checked_indices = {i for i, e in enumerate(self._entries) if e["checked"] and e["selected_item"] is not None}
+        visible_set = set(self._visible_indices)
+        hidden_checked = len(checked_indices - visible_set)
+        checked_count = len(checked_indices)
+
+        self.load_btn.setText(f"Load {checked_count} Asset(s) to Timeline")
+        hidden_note = f" ({hidden_checked} hidden by filter)" if hidden_checked else ""
         self.summary_lbl.setText(
-            f"{ready_count} / {len(self.shots)} shot(s) have comp renders ready to load. "
-            "Select row(s) above to override Identifier or Version per shot."
+            f"{checked_count} asset(s) checked to load{hidden_note} — "
+            f"{total_playable} playable asset(s) found across {len(self.shots)} shot(s)."
         )
 
-    def _get_selected_rows(self) -> List[int]:
-        return [idx.row() for idx in self.table.selectionModel().selectedRows()]
+    def _get_selected_entry_indices(self) -> List[int]:
+        indices: List[int] = []
+        for idx in self.table.selectionModel().selectedRows():
+            r = idx.row()
+            if 0 <= r < len(self._visible_indices):
+                indices.append(self._visible_indices[r])
+        return indices
+
+    def _on_table_item_changed(self, item: QTableWidgetItem):
+        if self._updating_table or item.column() != 0:
+            return
+        entry_idx = item.data(Qt.UserRole)
+        if not isinstance(entry_idx, int) or not (0 <= entry_idx < len(self._entries)):
+            return
+        entry = self._entries[entry_idx]
+        if not entry["has_media"]:
+            return
+        entry["checked"] = item.checkState() == Qt.Checked
+        self._update_summary_and_button()
+
+    def _on_cell_double_clicked(self, row: int, col: int):
+        if col <= 0 or not (0 <= row < len(self._visible_indices)):
+            return
+        entry_idx = self._visible_indices[row]
+        entry = self._entries[entry_idx]
+        if not entry["has_media"]:
+            return
+        new_checked = not entry["checked"]
+        entry["checked"] = new_checked
+        chk_item = self.table.item(row, 0)
+        if chk_item is not None:
+            self._updating_table = True
+            try:
+                chk_item.setCheckState(Qt.Checked if new_checked else Qt.Unchecked)
+            finally:
+                self._updating_table = False
+        self._update_summary_and_button()
+
+    def _on_check_visible(self):
+        self._updating_table = True
+        try:
+            for r, entry_idx in enumerate(self._visible_indices):
+                entry = self._entries[entry_idx]
+                if not entry["has_media"]:
+                    continue
+                entry["checked"] = True
+                chk_item = self.table.item(r, 0)
+                if chk_item is not None:
+                    chk_item.setCheckState(Qt.Checked)
+        finally:
+            self._updating_table = False
+        self._update_summary_and_button()
+
+    def _on_uncheck_all(self):
+        for entry in self._entries:
+            entry["checked"] = False
+        self._updating_table = True
+        try:
+            for r in range(self.table.rowCount()):
+                chk_item = self.table.item(r, 0)
+                if chk_item is not None:
+                    chk_item.setCheckState(Qt.Unchecked)
+        finally:
+            self._updating_table = False
+        self._update_summary_and_button()
 
     def _refresh_override_combos(self):
         self._updating_combos = True
         try:
-            self.shot_ident_cb.clear()
             self.shot_ver_cb.clear()
-
-            rows = self._get_selected_rows()
-            if not rows:
-                if self.shots:
-                    rows = [0]
+            sel_entry_indices = self._get_selected_entry_indices()
+            if not sel_entry_indices:
+                if self._visible_indices:
+                    sel_entry_indices = [self._visible_indices[0]]
                 else:
+                    self.override_lbl.setText("Selected Row Version:")
+                    self.shot_ver_cb.setEnabled(False)
                     return
 
-            shot = self.shots[rows[0]]
-            p_state = self.hub.vfx_shot_state.get(shot.shot_id, {})
-            renders_by_id = p_state.get("renders_by_id", {})
-            cur_ident = p_state.get("identifier", DEFAULT_COMP_IDENTIFIER)
-
-            shot_idents = list(self.ident_options)
-            for k in renders_by_id.keys():
-                if k not in shot_idents:
-                    shot_idents.append(k)
-
-            for id_name in shot_idents:
-                self.shot_ident_cb.addItem(id_name)
-            idx = self.shot_ident_cb.findText(cur_ident)
-            if idx >= 0:
-                self.shot_ident_cb.setCurrentIndex(idx)
-
-            versions: List[MediaItem] = p_state.get("versions", [])
+            entry = self._entries[sel_entry_indices[0]]
+            shot: Shot = entry["shot"]
+            versions: List[MediaItem] = entry.get("versions", [])
             if not versions:
-                self.shot_ver_cb.addItem("No Renders Found")
+                self.shot_ver_cb.addItem("No Assets Found")
+                self.shot_ver_cb.setEnabled(False)
             else:
+                self.shot_ver_cb.setEnabled(True)
                 latest_ver = versions[-1].version
                 self.shot_ver_cb.addItem(f"Latest ({latest_ver})")
                 for v in reversed(versions):
                     self.shot_ver_cb.addItem(v.version)
 
-                cur_mode = p_state.get("mode", "latest")
-                sel_item: Optional[MediaItem] = p_state.get("selected_item")
-                if cur_mode == "manual" and sel_item:
+                sel_item: Optional[MediaItem] = entry.get("selected_item")
+                if entry.get("mode") == "manual" and sel_item:
                     v_idx = self.shot_ver_cb.findText(sel_item.version)
                     if v_idx >= 0:
                         self.shot_ver_cb.setCurrentIndex(v_idx)
 
-            self.override_lbl.setText(
-                f"Override for {shot.shot_id}:" if len(rows) == 1 else f"Override for {len(rows)} Selected Shots:"
-            )
+            if len(sel_entry_indices) == 1:
+                self.override_lbl.setText(f"Version for {shot.shot_id} ({entry['identifier']}):")
+            else:
+                self.override_lbl.setText(f"Version for {len(sel_entry_indices)} Selected Rows:")
         finally:
             self._updating_combos = False
 
-    def _apply_shot_ident_and_version(self, shot_id: str, chosen_ident: str, chosen_ver_text: Optional[str] = None):
-        p_state = self.hub.vfx_shot_state.get(shot_id)
-        if not p_state:
-            return
-        renders_by_id: Dict[str, List[MediaItem]] = p_state.get("renders_by_id", {})
-        versions = renders_by_id.get(chosen_ident, [])
-        p_state["identifier"] = chosen_ident
-        p_state["versions"] = versions
-
-        comp_json = self.hub.project.comp_versions if self.hub.project else {}
-        shot_cfg = comp_json.setdefault(shot_id, {})
-        shot_cfg["active_identifier"] = chosen_ident
-        ident_cfg = shot_cfg.get(chosen_ident, {})
-
-        if not versions:
-            p_state["selected_item"] = None
-            p_state["mode"] = "latest"
-            p_state["comp_display"] = "-"
-        else:
-            latest_item = versions[-1]
-            if chosen_ver_text is None:
-                saved_mode = ident_cfg.get("mode", "latest")
-                saved_ver = ident_cfg.get("published_version", "")
-                if saved_mode == "manual" and saved_ver:
-                    v_match = next((v for v in versions if v.version == saved_ver), None)
-                    p_state["selected_item"] = v_match or latest_item
-                    p_state["mode"] = "manual" if v_match else "latest"
-                else:
-                    p_state["selected_item"] = latest_item
-                    p_state["mode"] = "latest"
-            else:
-                if chosen_ver_text.lower().startswith("latest"):
-                    p_state["selected_item"] = latest_item
-                    p_state["mode"] = "latest"
-                else:
-                    v_match = next((v for v in versions if v.version == chosen_ver_text), None)
-                    p_state["selected_item"] = v_match or latest_item
-                    p_state["mode"] = "manual" if v_match else "latest"
-
-            sel_item: MediaItem = p_state["selected_item"]
-            tl_ver = p_state.get("tl_comp", "")
-            if tl_ver == "None":
-                tl_ver = ""
-            p_state["comp_display"] = self.hub.format_comp_display(
-                sel_item.version, latest_item.version, tl_ver, p_state["mode"], chosen_ident
-            )
-            shot_cfg[chosen_ident] = {
-                "mode": p_state["mode"],
-                "published_version": sel_item.version,
-                "latest_version": latest_item.version,
-                "available_versions": [v.version for v in versions],
-            }
-
-        if self.hub.project:
-            self.hub.repo.save(self.hub.project)
-
-    def _update_table_rows(self, rows: List[int]):
-        for r in rows:
-            if 0 <= r < len(self.shots):
-                ident, tl_ver, sel_ver_str, file_str = self._format_row_fields(self.shots[r])
-                for c_idx, val in ((4, ident), (5, tl_ver), (6, sel_ver_str), (7, file_str)):
-                    it = QTableWidgetItem(str(val))
-                    it.setFlags(Qt.ItemIsSelectable | Qt.ItemIsEnabled)
-                    self.table.setItem(r, c_idx, it)
-
-    def _on_apply_ident_all(self):
-        chosen_ident = self.default_ident_cb.currentText().strip() or DEFAULT_COMP_IDENTIFIER
-        for shot in self.shots:
-            self._apply_shot_ident_and_version(shot.shot_id, chosen_ident, None)
-        self._populate_table()
-        self._refresh_override_combos()
-        self.hub.refresh_table(scan_vfx=False)
-
-    def _on_shot_ident_changed(self):
-        if self._updating_combos:
-            return
-        chosen_ident = self.shot_ident_cb.currentText().strip()
-        if not chosen_ident:
-            return
-        rows = self._get_selected_rows() or ([0] if self.shots else [])
-        for r in rows:
-            self._apply_shot_ident_and_version(self.shots[r].shot_id, chosen_ident, None)
-        self._update_table_rows(rows)
-        self._refresh_override_combos()
-        self.hub.refresh_table(scan_vfx=False)
+    def _update_visible_rows_for_entries(self, entry_indices: Set[int]):
+        self._updating_table = True
+        self.table.setUpdatesEnabled(False)
+        try:
+            for r, entry_idx in enumerate(self._visible_indices):
+                if entry_idx not in entry_indices:
+                    continue
+                entry = self._entries[entry_idx]
+                _, tl_ver, sel_ver_str, range_str, file_str, _ = self._format_entry_fields(entry)
+                for c_idx, val in ((5, tl_ver), (6, sel_ver_str), (7, range_str), (8, file_str)):
+                    it = self.table.item(r, c_idx)
+                    if it is not None:
+                        it.setText(str(val))
+                cat_item = self.table.item(r, 2)
+                asset_item = self.table.item(r, 3)
+                tl_item = self.table.item(r, 5)
+                if cat_item and asset_item and tl_item:
+                    self._apply_row_colors(cat_item, asset_item, tl_item, entry)
+        finally:
+            self.table.setUpdatesEnabled(True)
+            self._updating_table = False
 
     def _on_shot_ver_changed(self):
         if self._updating_combos:
             return
         chosen_ver_text = self.shot_ver_cb.currentText().strip()
-        if not chosen_ver_text or chosen_ver_text == "No Renders Found":
+        if not chosen_ver_text or chosen_ver_text == "No Assets Found":
             return
-        rows = self._get_selected_rows() or ([0] if self.shots else [])
-        for r in rows:
-            s = self.shots[r]
-            cur_ident = self.hub.vfx_shot_state.get(s.shot_id, {}).get("identifier", DEFAULT_COMP_IDENTIFIER)
-            self._apply_shot_ident_and_version(s.shot_id, cur_ident, chosen_ver_text)
-        self._update_table_rows(rows)
+
+        sel_entry_indices = self._get_selected_entry_indices()
+        if not sel_entry_indices:
+            if self._visible_indices:
+                sel_entry_indices = [self._visible_indices[0]]
+            else:
+                return
+
+        comp_json = self.hub.project.comp_versions if self.hub.project else {}
+        json_dirty = False
+        updated_set: Set[int] = set()
+
+        for entry_idx in sel_entry_indices:
+            entry = self._entries[entry_idx]
+            versions: List[MediaItem] = entry.get("versions", [])
+            if not versions:
+                continue
+
+            latest_item = versions[-1]
+            if chosen_ver_text.lower().startswith("latest"):
+                entry["selected_item"] = latest_item
+                entry["mode"] = "latest"
+            else:
+                v_match = next((v for v in versions if v.version == chosen_ver_text), None)
+                entry["selected_item"] = v_match or latest_item
+                entry["mode"] = "manual" if v_match else "latest"
+
+            sel_item: MediaItem = entry["selected_item"]
+            shot: Shot = entry["shot"]
+            cat = entry["category"]
+            ident = entry["identifier"]
+
+            if cat == "media" and not ident.lower().startswith("plate") and self.hub.project:
+                shot_cfg = comp_json.setdefault(shot.shot_id, {})
+                shot_cfg[ident] = {
+                    "mode": entry["mode"],
+                    "published_version": sel_item.version,
+                    "latest_version": latest_item.version,
+                    "available_versions": [v.version for v in versions],
+                }
+                if "active_identifier" not in shot_cfg:
+                    shot_cfg["active_identifier"] = ident
+                json_dirty = True
+
+                p_state = self.hub.vfx_shot_state.get(shot.shot_id)
+                if p_state and p_state.get("identifier") == ident:
+                    p_state["selected_item"] = sel_item
+                    p_state["mode"] = entry["mode"]
+                    tl_ver = p_state.get("tl_comp", "")
+                    if tl_ver == "None":
+                        tl_ver = ""
+                    p_state["comp_display"] = self.hub.format_comp_display(
+                        sel_item.version, latest_item.version, tl_ver, entry["mode"], ident
+                    )
+            updated_set.add(entry_idx)
+
+        if json_dirty and self.hub.project:
+            self.hub.repo.save(self.hub.project)
+
+        self._update_visible_rows_for_entries(updated_set)
         self.hub.refresh_table(scan_vfx=False)
 
     def _on_execute_load(self):
+        checked_entries = [
+            e for e in self._entries if e["checked"] and e["selected_item"] is not None
+        ]
+        if not checked_entries:
+            QMessageBox.information(self, "Load Assets", "No assets are checked to load onto the timeline.")
+            return
+
         r_proj = get_current_project(self.hub.resolve)
         if not r_proj:
             QMessageBox.warning(self, "Load Error", "No active DaVinci Resolve project.")
@@ -1717,31 +2540,72 @@ class ResolveLoadCompsDialog(QDialog):
         trim_handles = self.trim_chk.isChecked()
         trk_choice = self.track_cb.currentText()
         loaded_count = 0
+        skipped_missing_tl = 0
+        tl_map = build_timeline_map(r_proj)
+        curr_tl = r_proj.GetCurrentTimeline()
 
-        for shot in self.shots:
-            p_state = self.hub.vfx_shot_state.get(shot.shot_id)
-            sel_item: Optional[MediaItem] = p_state.get("selected_item") if p_state else None
-            if not sel_item:
-                continue
+        used_tracks_per_shot: Dict[Tuple[str, str], Set[int]] = {}
+        new_top_track_by_tl: Dict[str, int] = {}
+
+        for entry in checked_entries:
+            shot: Shot = entry["shot"]
+            sel_item: MediaItem = entry["selected_item"]
+            versions: List[MediaItem] = entry["versions"]
 
             tl_name = self.hub.get_shot_timeline_name(shot)
-            tl = get_timeline_by_name(r_proj, tl_name) or r_proj.GetCurrentTimeline()
+            tl = tl_map.get(tl_name) if tl_name else curr_tl
             if not tl:
+                if tl_name:
+                    skipped_missing_tl += 1
                 continue
 
+            tl_key = tl.GetName() or tl_name or "__current__"
+            fps = get_timeline_fps(tl)
+            cut_start_f = timecode_to_frame(shot.start_tc, fps) if shot.start_tc else 0
             track_count = int(tl.GetTrackCount("video") or 0)
+            used_for_shot = used_tracks_per_shot.setdefault((tl_key, shot.shot_id), set())
+
+            def _ensure_video_track(needed_trk: int) -> int:
+                nonlocal track_count
+                while track_count < needed_trk:
+                    added = tl.AddTrack("video")
+                    new_count = int(tl.GetTrackCount("video") or 0)
+                    if not added and new_count <= track_count:
+                        break
+                    track_count = max(new_count, track_count + 1)
+                return track_count
+
             if trk_choice.startswith("V") and " " in trk_choice:
                 target_trk = int(trk_choice.split(" ")[0][1:])
+                while target_trk in used_for_shot:
+                    target_trk += 1
+                _ensure_video_track(target_trk)
+                target_trk = min(target_trk, max(1, track_count))
+            elif trk_choice.startswith("New Top Track"):
+                if tl_key not in new_top_track_by_tl:
+                    _ensure_video_track(track_count + 1)
+                    new_top_track_by_tl[tl_key] = max(1, track_count)
+                target_trk = new_top_track_by_tl[tl_key]
+                while target_trk in used_for_shot:
+                    target_trk += 1
+                _ensure_video_track(target_trk)
+                target_trk = min(target_trk, max(1, track_count))
             else:
-                if p_state.get("existing_trk", -1) > 1:
-                    target_trk = p_state["existing_trk"]
-                elif track_count >= 2:
-                    target_trk = track_count
+                existing_trk = int(entry.get("existing_trk", -1))
+                if existing_trk > 1 and existing_trk not in used_for_shot:
+                    target_trk = existing_trk
+                    _ensure_video_track(target_trk)
                 else:
-                    tl.AddTrack("video")
-                    target_trk = int(tl.GetTrackCount("video") or 2)
+                    if track_count < 2:
+                        _ensure_video_track(2)
+                    target_trk = max(2, track_count)
+                    while target_trk in used_for_shot or has_clip_at_frame(tl, target_trk, cut_start_f):
+                        target_trk += 1
+                        prev_count = track_count
+                        if target_trk > track_count and _ensure_video_track(target_trk) <= prev_count:
+                            target_trk = max(1, track_count)
+                            break
 
-            versions = p_state.get("versions", [])
             is_latest = bool(versions and sel_item.version == versions[-1].version)
             if load_media_item_to_timeline(
                 resolve=self.hub.resolve,
@@ -1752,8 +2616,12 @@ class ResolveLoadCompsDialog(QDialog):
                 trim_handles=trim_handles,
                 is_latest=is_latest,
             ):
+                used_for_shot.add(target_trk)
                 loaded_count += 1
 
         self.hub.refresh_table(scan_vfx=True)
-        self.hub.statusBar().showMessage(f"Loaded {loaded_count} comp(s) onto Resolve timeline.")
+        msg = f"Loaded {loaded_count} asset(s) onto Resolve timeline."
+        if skipped_missing_tl:
+            msg += f" ({skipped_missing_tl} skipped: timeline not found)"
+        self.hub.statusBar().showMessage(msg)
         self.accept()

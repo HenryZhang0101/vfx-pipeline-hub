@@ -130,8 +130,12 @@ class CreateDCCSceneDialog(QDialog):
         shot_obj = self.project.get_shot(self.shot_id)
         start_f = shot_obj.start_frame if shot_obj else 1001
         end_f = shot_obj.end_frame if shot_obj else 1065
-        fps = self.project.fps
-        width, height = self.project.resolution
+        fps = self.project.effective_shot_fps(shot_obj)
+        width, height = (
+            shot_obj.resolution
+            if (shot_obj and shot_obj.resolution)
+            else self.project.resolution
+        )
 
         all_media = self.repo.scan_all_shot_media(self.project, self.shot_id)
         plates = [

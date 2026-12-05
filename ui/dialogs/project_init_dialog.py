@@ -64,8 +64,11 @@ class ProjectInitDialog(QDialog):
         self.name_edit = QLineEdit(infer_project_name_from_path(default_root) if default_root else "")
         grid.addWidget(self.name_edit, 1, 1, 1, 2)
 
-        grid.addWidget(QLabel("FPS:"), 2, 0)
+        fps_lbl = QLabel("Default FPS:")
+        fps_lbl.setToolTip("Default frame rate inherited by shots unless overridden per-shot.")
+        grid.addWidget(fps_lbl, 2, 0)
         self.fps_combo = FpsComboBox(fps=24.0)
+        self.fps_combo.setToolTip("Default frame rate inherited by shots unless overridden per-shot.")
         grid.addWidget(self.fps_combo, 2, 1, 1, 2)
 
         grid.addWidget(QLabel("Resolution:"), 3, 0)

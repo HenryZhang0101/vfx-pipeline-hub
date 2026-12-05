@@ -19,7 +19,7 @@ from config import DEFAULT_HANDLES, DEFAULT_START_FRAME
 from core.models.resolution import ResolutionPreset, default_resolution_presets
 from core.timecode import format_shot_id, split_shot_id
 from ui.theme import get_active_stylesheet
-from ui.widgets.spec_widgets import ResolutionPickerWidget
+from ui.widgets.spec_widgets import FpsComboBox, ResolutionPickerWidget
 
 
 class NewShotDialog(QDialog):
@@ -34,6 +34,7 @@ class NewShotDialog(QDialog):
         default_handles: int = DEFAULT_HANDLES,
         project_resolution: Optional[Tuple[float, float]] = None,
         resolution_presets: Optional[List[ResolutionPreset]] = None,
+        project_fps: float = 24.0,
     ):
         super().__init__(parent)
         self.seq = ""
@@ -42,6 +43,7 @@ class NewShotDialog(QDialog):
         self.end_frame = int(default_start_frame) + 64
         self.handles = int(default_handles)
         self.resolution: Optional[Tuple[float, float]] = None
+        self.fps: float = 0.0
         self.notes = ""
 
         def_seq, def_shot = split_shot_id(default_shot_id)
@@ -99,9 +101,16 @@ class NewShotDialog(QDialog):
         )
         g.addWidget(self.res_picker, 5, 1)
 
-        g.addWidget(QLabel("Notes:"), 6, 0)
+        g.addWidget(QLabel("FPS:"), 6, 0)
+        self.fps_combo = FpsComboBox(
+            fps=0.0,
+            project_default_fps=float(project_fps or 24.0),
+        )
+        g.addWidget(self.fps_combo, 6, 1)
+
+        g.addWidget(QLabel("Notes:"), 7, 0)
         self.notes_edit = QLineEdit()
-        g.addWidget(self.notes_edit, 6, 1)
+        g.addWidget(self.notes_edit, 7, 1)
         lay.addLayout(g)
 
         btns = QHBoxLayout()
@@ -132,5 +141,6 @@ class NewShotDialog(QDialog):
         self.end_frame = max(self.start_frame, self.ef_spin.value())
         self.handles = self.handles_spin.value()
         self.resolution = self.res_picker.resolution_value()
+        self.fps = self.fps_combo.fps_value()
         self.notes = self.notes_edit.text().strip()
         self.accept()

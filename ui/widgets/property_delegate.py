@@ -18,7 +18,15 @@ from qtpy.QtWidgets import (
     QWidgetAction,
 )
 
-from core.models import DEFAULT_OPTION_COLOR, Project, PropertyType, ShotProperty
+from config import COMMON_FPS_PRESETS
+from core.models import (
+    DEFAULT_OPTION_COLOR,
+    Project,
+    PropertyType,
+    ShotProperty,
+    format_fps_value,
+    parse_fps_value,
+)
 from ui.theme import get_active_stylesheet
 from ui.widgets.property_widgets import (
     build_options_for_property,
@@ -37,6 +45,7 @@ _DELEGATE_PROP_TYPES = frozenset({
     PropertyType.PEOPLE,
     PropertyType.DATE,
     PropertyType.CHECKBOX,
+    PropertyType.FPS,
 })
 
 
@@ -87,6 +96,8 @@ class PropertyPillDelegate(QStyledItemDelegate):
         ptype = prop.prop_type
         if ptype == PropertyType.CHECKBOX:
             self._paint_checkbox(painter, option.rect, ShotProperty.parse_bool(val_str), hovered)
+        elif ptype == PropertyType.FPS:
+            self._paint_fps_pill(painter, rect, project, val_str, hovered)
         elif ptype == PropertyType.DATE:
             self._paint_date_pill(painter, rect, val_str, hovered)
         elif ptype == PropertyType.MULTI_SELECT or (ptype == PropertyType.PEOPLE and prop.allow_multiple):
@@ -214,6 +225,61 @@ class PropertyPillDelegate(QStyledItemDelegate):
         painter.setPen(QColor("#9B9A97"))
         painter.drawText(arrow_rect, Qt.AlignCenter, "▾")
 
+    def _paint_fps_pill(
+        self,
+        painter: QPainter,
+        rect: QRect,
+        project: Optional[Project],
+        val_str: str,
+        hovered: bool,
+    ) -> None:
+        pill_h = min(26, max(20, rect.height()))
+        y = rect.y() + (rect.height() - pill_h) // 2
+        pill_rect = QRectF(rect.x() + 0.5, y + 0.5, max(10, rect.width() - 1), pill_h - 1)
+        path = QPainterPath()
+        path.addRoundedRect(pill_rect, 5.0, 5.0)
+
+        proj_fps = float(project.fps or 24.0) if project else 24.0
+        shot_fps = parse_fps_value(val_str)
+        is_override = shot_fps > 0.0
+        differs_from_default = is_override and abs(shot_fps - proj_fps) > 1e-3
+
+        if not is_override:
+            bg = QColor("#2C2C2C" if hovered else "#202020")
+            border = QColor("#3E3E3E" if hovered else "#2F2F2F")
+            fg = QColor("#E3E2E0" if hovered else "#9B9A97")
+            font = QFont("Segoe UI", 9, QFont.Normal)
+            label = f"{proj_fps:g} fps"
+        elif differs_from_default:
+            c = normalize_qcolor("#C26D2D")
+            bg = QColor(c.red(), c.green(), c.blue(), 92 if hovered else 61)
+            border = c.lighter(125) if hovered else QColor(c.red(), c.green(), c.blue(), 145)
+            fg = QColor("#F1F0EE")
+            font = QFont("Segoe UI", 9, QFont.DemiBold)
+            label = f"{shot_fps:g} fps"
+        else:
+            bg = QColor("#343434" if hovered else "#282828")
+            border = QColor("#4A4A4A" if hovered else "#3A3A3A")
+            fg = QColor("#F1F0EE")
+            font = QFont("Segoe UI", 9, QFont.Medium)
+            label = f"{shot_fps:g} fps"
+
+        painter.fillPath(path, bg)
+        painter.setPen(QPen(border, 1.0))
+        painter.drawPath(path)
+
+        painter.setFont(font)
+        painter.setPen(fg)
+        fm = QFontMetrics(font)
+        arrow_w = 14
+        text_rect = pill_rect.adjusted(8, 0, -(arrow_w + 4), 0)
+        elided = fm.elidedText(label, Qt.ElideRight, max(10, int(text_rect.width())))
+        painter.drawText(text_rect, Qt.AlignVCenter | Qt.AlignLeft, elided)
+
+        arrow_rect = QRectF(pill_rect.right() - arrow_w - 4, pill_rect.y(), arrow_w, pill_rect.height())
+        painter.setPen(QColor("#9B9A97"))
+        painter.drawText(arrow_rect, Qt.AlignCenter, "▾")
+
     def _paint_date_pill(self, painter: QPainter, rect: QRect, val_str: str, hovered: bool) -> None:
         pill_h = min(26, max(20, rect.height()))
         y = rect.y() + (rect.height() - pill_h) // 2
@@ -278,6 +344,10 @@ class PropertyPillDelegate(QStyledItemDelegate):
             if (parent_widget is not None and hasattr(parent_widget, "viewport"))
             else event.globalPos()
         )
+
+        if ptype == PropertyType.FPS:
+            self._open_fps_menu(parent_widget, global_pos, index, prop, project, val_str)
+            return True
 
         if ptype == PropertyType.DATE:
             self._open_date_popup(parent_widget, global_pos, index, prop, val_str)
@@ -374,6 +444,52 @@ class PropertyPillDelegate(QStyledItemDelegate):
             act_clear = menu.addAction("Clear All")
             act_clear.triggered.connect(lambda: self._on_commit(index, prop, ""))
 
+        menu.exec_(global_pos)
+
+    def _open_fps_menu(
+        self,
+        parent: Optional[QWidget],
+        global_pos: QPoint,
+        index,
+        prop: ShotProperty,
+        project: Optional[Project],
+        val_str: str,
+    ) -> None:
+        menu = QMenu(parent)
+        menu.setStyleSheet(get_active_stylesheet())
+        proj_fps = float(project.fps or 24.0) if project else 24.0
+        cur_fps = parse_fps_value(val_str)
+
+        act_def = menu.addAction(f"Project Default ({proj_fps:g} fps)")
+        act_def.setCheckable(True)
+        act_def.setChecked(cur_fps <= 0.0)
+        act_def.triggered.connect(lambda: self._on_commit(index, prop, ""))
+
+        menu.addSeparator()
+        for label, preset_val in COMMON_FPS_PRESETS:
+            act = menu.addAction(label)
+            act.setCheckable(True)
+            act.setChecked(cur_fps > 0.0 and abs(cur_fps - float(preset_val)) < 1e-3)
+            act.triggered.connect(lambda _=False, v=preset_val: self._on_commit(index, prop, format_fps_value(v)))
+
+        menu.addSeparator()
+        act_custom = menu.addAction("Custom FPS...")
+
+        def _prompt_custom() -> None:
+            init_val = cur_fps if cur_fps > 0.0 else proj_fps
+            val, ok = QInputDialog.getDouble(
+                parent,
+                "Custom Frame Rate",
+                "Frame Rate (FPS):",
+                init_val,
+                1.0,
+                1000.0,
+                3,
+            )
+            if ok and val > 0.0:
+                self._on_commit(index, prop, format_fps_value(val))
+
+        act_custom.triggered.connect(_prompt_custom)
         menu.exec_(global_pos)
 
     def _open_date_popup(

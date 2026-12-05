@@ -14,6 +14,7 @@ from dccs.nuke.context import (
     VERSION_MODE_MATCH_SCRIPT,
     VERSION_MODES,
     build_write_output_path,
+    is_movie_file,
     parse_version_number,
     resolve_active_context,
     sanitize_identifier,
@@ -431,23 +432,38 @@ def create_read_from_write(node):
         nuke.message("Write node has no output filepath.")
         return None
 
+    use_limit = bool(node.knob("use_limit").value()) if node.knob("use_limit") else False
+    if use_limit and node.knob("first") and node.knob("last"):
+        write_first = int(node.knob("first").value())
+        write_last = int(node.knob("last").value())
+    else:
+        write_first = int(nuke.root().firstFrame())
+        write_last = int(nuke.root().lastFrame())
+
     out_dir = os.path.dirname(os.path.normpath(file_val))
     repo = ProjectRepository()
     inspected = repo.inspect_media_folder(out_dir) if os.path.isdir(out_dir) else None
 
-    if inspected:
+    if is_movie_file(file_val):
+        if os.path.isfile(file_val):
+            read_pattern = file_val.replace("\\", "/")
+        elif inspected and not inspected.get("is_sequence") and is_movie_file(inspected.get("nuke_pattern", "")):
+            read_pattern = inspected["nuke_pattern"]
+        else:
+            read_pattern = file_val.replace("\\", "/")
+        is_seq = False
+        first_f = write_first
+        last_f = write_last
+    elif inspected:
         read_pattern = inspected["nuke_pattern"]
+        is_seq = bool(inspected.get("is_sequence", False))
         first_f = int(inspected["start_frame"])
         last_f = int(inspected["end_frame"])
     else:
         read_pattern = file_val.replace("\\", "/")
-        use_limit = bool(node.knob("use_limit").value()) if node.knob("use_limit") else False
-        if use_limit and node.knob("first") and node.knob("last"):
-            first_f = int(node.knob("first").value())
-            last_f = int(node.knob("last").value())
-        else:
-            first_f = int(nuke.root().firstFrame())
-            last_f = int(nuke.root().lastFrame())
+        is_seq = not is_movie_file(read_pattern)
+        first_f = write_first
+        last_f = write_last
 
     shot_id = str(node.knob("vfx_shot_id").value() or "") if node.knob("vfx_shot_id") else ""
     ident = str(node.knob("vfx_identifier").value() or DEFAULT_COMP_IDENTIFIER) if node.knob("vfx_identifier") else DEFAULT_COMP_IDENTIFIER
@@ -456,18 +472,20 @@ def create_read_from_write(node):
     undo = nuke.Undo()
     undo.begin("Create Read from Pipeline Write")
     try:
-        read_node = nuke.nodes.Read(
-            file=read_pattern,
-            first=first_f,
-            last=last_f,
-            origfirst=first_f,
-            origlast=last_f,
+        from dccs.nuke.media_loader import configure_read_node, stamp_read_pipeline_knobs
+
+        read_node = nuke.nodes.Read()
+        configure_read_node(
+            read_node,
+            file_path=read_pattern,
+            is_sequence=is_seq,
+            start_frame=first_f,
+            end_frame=last_f,
+            timeline_start_frame=write_first,
         )
         read_node.setXpos(int(node.xpos()) + 140)
         read_node.setYpos(int(node.ypos()))
         read_node.knob("label").setValue(f"{ident} ({version})\n[value first]-[value last]")
-
-        from dccs.nuke.media_loader import stamp_read_pipeline_knobs
 
         stamp_read_pipeline_knobs(
             read_node,
@@ -525,8 +543,8 @@ def post_render_thumbnail(node) -> Optional[str]:
             "version_dir": out_dir,
             **inspected,
         }
-        ok, thumb_path = generate_media_thumbnail(project, media_item, force=True)
-        if ok:
+        thumb_path = generate_media_thumbnail(project, media_item, force=True)
+        if thumb_path:
             _tprint(f"Updated Project Manager thumbnail: {thumb_path}")
             return thumb_path
     except Exception as exc:

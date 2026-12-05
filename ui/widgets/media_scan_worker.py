@@ -120,6 +120,7 @@ class ExcelExportWorker(QThread):
             timestamp,
             list(project.shot_custom_fields),
             dict(project.get_status_property().color_map()),
+            float(project.fps or 24.0),
         )
         # Drop any older queued export so we only write the latest state
         while not self._queue.empty():
@@ -148,6 +149,7 @@ class ExcelExportWorker(QThread):
                 timestamp,
                 custom_fields,
                 status_colors,
+                default_fps,
             ) = item
             try:
                 ok = save_shots_to_excel(
@@ -158,6 +160,7 @@ class ExcelExportWorker(QThread):
                     last_modified=timestamp,
                     custom_field_names=custom_fields,
                     status_colors=status_colors,
+                    default_fps=default_fps,
                 )
             except Exception as e:
                 print(f"Warning in ExcelExportWorker: {e}")

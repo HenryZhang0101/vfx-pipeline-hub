@@ -10,7 +10,6 @@ from typing import Any, Dict, List, Optional, Tuple
 from config import (
     ASSET_3D_EXTENSIONS,
     DEFAULT_HANDLES,
-    DEFAULT_SHOT_DEPARTMENTS,
     DEFAULT_START_FRAME,
     MEDIA_EXTENSIONS,
     SEQUENCE_EXTENSIONS,
@@ -54,7 +53,7 @@ class ProjectRepository:
     """
 
     def __init__(self) -> None:
-        self._media_cache: Dict[Tuple[str, str], Tuple[Tuple[Any, ...], List[MediaItem]]] = {}
+        self._media_cache: Dict[Tuple[Any, ...], Tuple[Tuple[Any, ...], List[MediaItem]]] = {}
         self._media_cache_lock = threading.Lock()
 
     def invalidate_media_cache(self, shot_id: Optional[str] = None, project: Optional[Project] = None) -> None:
@@ -80,14 +79,17 @@ class ProjectRepository:
                 self._media_cache.pop(k, None)
 
     @staticmethod
-    def _shot_media_dir_signature(shot_dir: str) -> Tuple[Any, ...]:
+    def _shot_media_dir_signature(
+        shot_dir: str,
+        categories: Tuple[str, ...] = ("media", "assets"),
+    ) -> Tuple[Any, ...]:
         """
-        Cheap directory signature for <shot>/media and <shot>/assets plus their immediate
+        Cheap directory signature for <shot>/media and/or <shot>/assets plus their immediate
         identifier subdirectories. On Windows, os.scandir() fetches mtimes in a single
         directory read with zero extra stat syscalls.
         """
         sig: List[Any] = []
-        for cat_name in ("media", "assets"):
+        for cat_name in categories:
             cat_root = os.path.join(shot_dir, cat_name)
             try:
                 cat_st = os.stat(cat_root)
@@ -129,14 +131,11 @@ class ProjectRepository:
         return norm
 
     def initialize_structure(self, project: Project) -> Tuple[bool, str]:
-        """Creates the VFX project directory structure (_thumbnails, export_folder, and project.json)."""
+        """Initializes the VFX project root and project.json (_thumbnails, exports, and shot folders are created on demand)."""
         if not project.root_dir:
             return False, "VFX project root directory is not set."
         try:
             os.makedirs(project.vfx_root, exist_ok=True)
-            os.makedirs(project.thumbnails_dir, exist_ok=True)
-            if project.exports_dir:
-                os.makedirs(project.exports_dir, exist_ok=True)
             if not os.path.isfile(project.project_json_path):
                 self.save(project)
             return True, f"Initialized VFX project structure at {project.vfx_root}"
@@ -167,8 +166,6 @@ class ProjectRepository:
             return False
         try:
             os.makedirs(project.vfx_root, exist_ok=True)
-            if project.exports_dir:
-                os.makedirs(project.exports_dir, exist_ok=True)
             with open(project.project_json_path, "w", encoding="utf-8") as f:
                 json.dump(project.to_dict(), f, indent=2)
             return True
@@ -192,7 +189,7 @@ class ProjectRepository:
         handles: int = DEFAULT_HANDLES,
         departments: Optional[List[Dict[str, str]]] = None,
     ) -> Tuple[bool, str]:
-        """Creates the shot directory structure and registers the shot in Project if missing."""
+        """Registers or updates a shot in Project; shot directories are created lazily when media, assets, or scene files are written."""
         if not project.root_dir:
             return False, "Project root directory is not set."
         seq, shot_code = split_shot_id(shot_id)
@@ -201,15 +198,7 @@ class ProjectRepository:
 
         norm_id = format_shot_id(seq, shot_code)
         shot_dir = self.get_shot_dir(project, norm_id)
-        depts = departments or DEFAULT_SHOT_DEPARTMENTS
         try:
-            for sub in ("media", "assets", "scenes"):
-                os.makedirs(os.path.join(shot_dir, sub), exist_ok=True)
-            for dept in depts:
-                dept_name = dept.get("name", "") if isinstance(dept, dict) else str(dept)
-                if dept_name:
-                    os.makedirs(os.path.join(shot_dir, "scenes", dept_name), exist_ok=True)
-
             existing = project.get_shot(norm_id)
             if existing is None:
                 project.add_shot(
@@ -514,7 +503,6 @@ class ProjectRepository:
         if not version.startswith("v"):
             version = f"v{int(version):04d}"
         dept_dir = os.path.join(self.get_shot_dir(project, shot_id), "scenes", department)
-        os.makedirs(dept_dir, exist_ok=True)
         seq, shot = split_shot_id(shot_id)
         norm_id = format_shot_id(seq, shot)
         tag = task_label or department.lower()
@@ -555,7 +543,6 @@ class ProjectRepository:
         seq, shot = split_shot_id(shot_id)
         norm_id = format_shot_id(seq, shot)
         out_dir = os.path.join(self.get_shot_dir(project, norm_id), "media", identifier, version)
-        os.makedirs(out_dir, exist_ok=True)
         base_name = f"{norm_id}_{identifier}_{version}"
         return out_dir, base_name
 
@@ -580,8 +567,15 @@ class ProjectRepository:
                     max_v = max(max_v, int(m.group(1)))
         return f"v{max_v + 1:04d}"
 
-    def scan_all_shot_media(self, project: Project, shot_id: str, use_cache: bool = True) -> List[MediaItem]:
-        """Scans media/<identifier>/<version>/ and assets/<identifier>/<version>/ for a shot."""
+    def scan_all_shot_media(
+        self,
+        project: Project,
+        shot_id: str,
+        use_cache: bool = True,
+        categories: Tuple[str, ...] = ("media", "assets"),
+        check_thumbs: bool = True,
+    ) -> List[MediaItem]:
+        """Scans media/<identifier>/<version>/ and/or assets/<identifier>/<version>/ for a shot."""
         items: List[MediaItem] = []
         if not project.root_dir or not shot_id:
             return items
@@ -592,8 +586,9 @@ class ProjectRepository:
         if not os.path.isdir(shot_dir):
             return items
 
-        cache_key = (os.path.normcase(os.path.normpath(project.vfx_root)), norm_sid)
-        sig = self._shot_media_dir_signature(shot_dir) if use_cache else None
+        norm_cats = tuple(categories)
+        cache_key = (os.path.normcase(os.path.normpath(project.vfx_root)), norm_sid, norm_cats, bool(check_thumbs))
+        sig = self._shot_media_dir_signature(shot_dir, norm_cats) if use_cache else None
         if use_cache and sig is not None:
             with self._media_cache_lock:
                 cached = self._media_cache.get(cache_key)
@@ -608,25 +603,23 @@ class ProjectRepository:
 
         # Pre-index existing media thumbnail filenames in one scandir (avoids N os.path.isfile calls)
         existing_thumbs: set = set()
-        media_thumb_dir = os.path.join(project.thumbnails_dir, "media", norm_sid) if project.thumbnails_dir else ""
-        if media_thumb_dir:
-            try:
-                with os.scandir(media_thumb_dir) as t_it:
-                    for t_entry in t_it:
-                        try:
-                            if t_entry.is_file() and t_entry.stat().st_size > 0:
-                                existing_thumbs.add(os.path.normcase(os.path.normpath(t_entry.path)))
-                        except OSError:
-                            continue
-            except OSError:
-                pass
+        if check_thumbs:
+            media_thumb_dir = os.path.join(project.thumbnails_dir, "media", norm_sid) if project.thumbnails_dir else ""
+            if media_thumb_dir:
+                try:
+                    with os.scandir(media_thumb_dir) as t_it:
+                        for t_entry in t_it:
+                            try:
+                                if t_entry.is_file() and t_entry.stat().st_size > 0:
+                                    existing_thumbs.add(os.path.normcase(os.path.normpath(t_entry.path)))
+                            except OSError:
+                                continue
+                except OSError:
+                    pass
 
-        categories = (
-            ("media", os.path.join(shot_dir, "media")),
-            ("assets", os.path.join(shot_dir, "assets")),
-        )
+        cat_pairs = tuple((cat_name, os.path.join(shot_dir, cat_name)) for cat_name in norm_cats)
 
-        for cat_name, cat_root in categories:
+        for cat_name, cat_root in cat_pairs:
             try:
                 id_entries = sorted(os.scandir(cat_root), key=lambda e: e.name)
             except OSError:
@@ -671,7 +664,7 @@ class ProjectRepository:
                                 info["aov"] = sub_entry.name
                                 break
                     if info:
-                        m_thumb = get_media_thumbnail_path(project, norm_sid, cat_name, identifier, v_name)
+                        m_thumb = get_media_thumbnail_path(project, norm_sid, cat_name, identifier, v_name) if check_thumbs else ""
                         has_t = bool(m_thumb and os.path.normcase(os.path.normpath(m_thumb)) in existing_thumbs)
                         m_key = make_media_key(norm_sid, cat_name, identifier, v_name)
                         persisted = project.get_media_meta(m_key)
@@ -690,7 +683,7 @@ class ProjectRepository:
                         items.append(item)
 
         if use_cache:
-            post_sig = self._shot_media_dir_signature(shot_dir)
+            post_sig = self._shot_media_dir_signature(shot_dir, norm_cats)
             with self._media_cache_lock:
                 self._media_cache[cache_key] = (post_sig, list(items))
         return items

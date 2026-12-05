@@ -15,6 +15,7 @@ from config import (
     RESOLVE_UTILITY_DIR,
     SEQUENCE_EXTENSIONS,
 )
+from core.models.shot import parse_fps_value
 from core.timecode import format_shot_id, frame_to_timecode, timecode_to_frame
 
 _extra_lib_paths = [
@@ -167,6 +168,10 @@ def get_project_name(resolve) -> Optional[str]:
     return project.GetName() if project else None
 
 
+_COMP_VERSION_RE = re.compile(r"[_-](v\d{3,4})\b", re.IGNORECASE)
+_COMP_CLIP_RE = re.compile(r"[_-]comp[_-]v\d+", re.IGNORECASE)
+
+
 def get_timeline_by_name(project, name: str):
     if not project or not name:
         return None
@@ -176,6 +181,21 @@ def get_timeline_by_name(project, name: str):
         if tl and tl.GetName() == name:
             return tl
     return None
+
+
+def build_timeline_map(project) -> Dict[str, Any]:
+    """Return a {timeline_name: Timeline} dict in a single pass over the Resolve project."""
+    tl_map: Dict[str, Any] = {}
+    if not project:
+        return tl_map
+    count = int(project.GetTimelineCount() or 0)
+    for i in range(1, count + 1):
+        tl = project.GetTimelineByIndex(i)
+        if tl:
+            name = tl.GetName()
+            if name:
+                tl_map[name] = tl
+    return tl_map
 
 
 def list_timelines(project) -> List[Any]:
@@ -199,6 +219,21 @@ def get_timeline_fps(timeline) -> float:
         return float(val) if val else 24.0
     except Exception:
         return 24.0
+
+
+def get_timeline_item_fps(item, fallback_fps: float = 24.0) -> float:
+    """Return the source clip's native FPS from Resolve MediaPoolItem, falling back to fallback_fps."""
+    if item is not None:
+        try:
+            mpi = item.GetMediaPoolItem()
+            if mpi is not None:
+                raw = mpi.GetClipProperty("FPS")
+                parsed = parse_fps_value(raw)
+                if parsed > 0.0:
+                    return parsed
+        except Exception:
+            pass
+    return float(fallback_fps or 24.0)
 
 
 def get_resolve_specs(resolve) -> Tuple[float, Tuple[int, int]]:
@@ -358,14 +393,14 @@ def capture_shot_thumbnail_to_vfx(
     resolve_project = resolve_project or get_current_project(resolve)
     if not resolve_project:
         return None
-    tl = get_timeline_by_name(resolve_project, timeline_name) or resolve_project.GetCurrentTimeline()
+    tl_name = str(timeline_name or "").strip()
+    tl = get_timeline_by_name(resolve_project, tl_name) if tl_name else resolve_project.GetCurrentTimeline()
     if not tl:
         return None
     curr_tl = resolve_project.GetCurrentTimeline()
     if not curr_tl or curr_tl.GetName() != tl.GetName():
         resolve_project.SetCurrentTimeline(tl)
 
-    os.makedirs(vfx_project.thumbnails_dir, exist_ok=True)
     target_thumb = os.path.join(vfx_project.thumbnails_dir, f"{shot.shot_id}.png")
     if save_clip_thumbnail_to_file(resolve, tl, shot.start_tc, target_thumb, restore_edit_page=restore_edit_page):
         resize_image_file(target_thumb, 720)
@@ -414,6 +449,7 @@ def get_playhead_clip_info(resolve) -> Tuple[Optional[Dict[str, Any]], str]:
     start_f = int(found_item.GetStart())
     dur_f = int(found_item.GetDuration())
     end_f = start_f + dur_f
+    clip_fps = get_timeline_item_fps(found_item, fallback_fps=fps)
     return (
         {
             "clip_name": found_item.GetName() or "Clip",
@@ -424,7 +460,8 @@ def get_playhead_clip_info(resolve) -> Tuple[Optional[Dict[str, Any]], str]:
             "start_tc": frame_to_timecode(start_f, fps),
             "end_tc": frame_to_timecode(end_f, fps),
             "dur_f": dur_f,
-            "fps": fps,
+            "fps": clip_fps,
+            "timeline_fps": fps,
         },
         "",
     )
@@ -445,6 +482,7 @@ def collect_timeline_clips(timeline, track_index: int) -> List[Dict[str, Any]]:
         start_f = int(it.GetStart())
         dur_f = int(it.GetDuration())
         end_f = start_f + dur_f
+        clip_fps = get_timeline_item_fps(it, fallback_fps=fps)
         results.append(
             {
                 "clip_name": cname,
@@ -455,7 +493,8 @@ def collect_timeline_clips(timeline, track_index: int) -> List[Dict[str, Any]]:
                 "start_tc": frame_to_timecode(start_f, fps),
                 "end_tc": frame_to_timecode(end_f, fps),
                 "dur_f": dur_f,
-                "fps": fps,
+                "fps": clip_fps,
+                "timeline_fps": fps,
                 "marker_name": "",
                 "marker_note": "",
                 "marker_color": "",
@@ -512,6 +551,7 @@ def collect_timeline_markers(timeline, color_filter: str = "All") -> List[Dict[s
             end_f = start_f + dur_f
             clip_name = str(m_info.get("name") or f"Marker@{frame_to_timecode(start_f, fps)}")
 
+        clip_fps = get_timeline_item_fps(found_item, fallback_fps=fps) if found_item else fps
         results.append(
             {
                 "clip_name": clip_name,
@@ -522,7 +562,8 @@ def collect_timeline_markers(timeline, color_filter: str = "All") -> List[Dict[s
                 "start_tc": frame_to_timecode(start_f, fps),
                 "end_tc": frame_to_timecode(end_f, fps),
                 "dur_f": dur_f,
-                "fps": fps,
+                "fps": clip_fps,
+                "timeline_fps": fps,
                 "marker_name": str(m_info.get("name") or ""),
                 "marker_note": str(m_info.get("note") or ""),
                 "marker_color": m_color,
@@ -531,29 +572,161 @@ def collect_timeline_markers(timeline, color_filter: str = "All") -> List[Dict[s
     return results
 
 
+class TimelineCompIndex:
+    """
+    Lightweight pure-Python snapshot of comp-versioned video clips on a Resolve timeline.
+    Queries Resolve IPC once per timeline instead of once per shot, skipping GetStart/GetEnd
+    completely for non-versioned editorial clips.
+    """
+
+    def __init__(self, timeline) -> None:
+        # Entries in top-to-bottom track order: (start_f, end_f, lower_name, ver_str, trk_idx)
+        self._entries: List[Tuple[int, int, str, str, int]] = []
+        if not timeline:
+            return
+        track_count = int(timeline.GetTrackCount("video") or 0)
+        for trk_idx in range(track_count, 0, -1):
+            for item in (timeline.GetItemListInTrack("video", trk_idx) or []):
+                c_name = (item.GetName() or "").lower()
+                if not c_name:
+                    continue
+                m = _COMP_VERSION_RE.search(c_name)
+                if not m:
+                    continue
+                start_f = int(item.GetStart())
+                end_f = int(item.GetEnd())
+                self._entries.append((start_f, end_f, c_name, m.group(1), trk_idx))
+
+    def find_comp_version(self, start_frame: int, seq: str, shot_code: str) -> Tuple[str, int]:
+        """Detect the highest-track comp version (e.g. 'v0003') at `start_frame` with zero RPC calls."""
+        if not self._entries:
+            return "", -1
+        prefix_dash = f"{seq}-{shot_code}".lower()
+        prefix_under = f"{seq}_{shot_code}".lower()
+        fallback: Tuple[str, int] = ("", -1)
+        for start_f, end_f, c_name, ver_str, trk_idx in self._entries:
+            if (start_f <= start_frame < end_f or abs(start_f - start_frame) <= 2) and (
+                prefix_dash in c_name or prefix_under in c_name
+            ):
+                if _COMP_CLIP_RE.search(c_name):
+                    return ver_str, trk_idx
+                if not fallback[0]:
+                    fallback = (ver_str, trk_idx)
+        return fallback
+
+    def find_asset_version(
+        self, start_frame: int, seq: str, shot_code: str, identifier: str = ""
+    ) -> Tuple[str, int]:
+        """Detect the highest-track version for a specific `identifier` at `start_frame` with zero RPC calls."""
+        if not identifier:
+            return self.find_comp_version(start_frame, seq, shot_code)
+        if not self._entries:
+            return "", -1
+        prefix_dash = f"{seq}-{shot_code}".lower()
+        prefix_under = f"{seq}_{shot_code}".lower()
+        ident_re = re.compile(rf"[_-]{re.escape(identifier.lower())}[_-]v\d{{3,4}}\b")
+        for start_f, end_f, c_name, ver_str, trk_idx in self._entries:
+            if (
+                (start_f <= start_frame < end_f or abs(start_f - start_frame) <= 2)
+                and (prefix_dash in c_name or prefix_under in c_name)
+                and ident_re.search(c_name)
+            ):
+                return ver_str, trk_idx
+        return "", -1
+
+
+def snapshot_timeline_video_clips(timeline) -> List[Tuple[int, List[Tuple[str, int, int, Any]]]]:
+    """
+    Snapshot all non-comp video clips on `timeline` in a single pass.
+    Returns [(trk_idx, [(clip_name, start_f, end_f, item), ...]), ...].
+    """
+    if not timeline:
+        return []
+    tracks: List[Tuple[int, List[Tuple[str, int, int, Any]]]] = []
+    track_count = int(timeline.GetTrackCount("video") or 0)
+    for trk_idx in range(1, track_count + 1):
+        clips: List[Tuple[str, int, int, Any]] = []
+        for it in (timeline.GetItemListInTrack("video", trk_idx) or []):
+            name = it.GetName() or ""
+            if _COMP_CLIP_RE.search(name):
+                continue
+            clips.append((name, int(it.GetStart()), int(it.GetEnd()), it))
+        tracks.append((trk_idx, clips))
+    return tracks
+
+
+def _match_track_clip_by_timecode(
+    clips: List[Tuple[str, int, int, Any]],
+    cut_start_f: int,
+    shot_name: str,
+) -> Optional[Any]:
+    """Select the best clip on a single track at `cut_start_f` using timecode priority."""
+    near_candidates: List[Tuple[int, int, int, Any]] = []
+    containing_match: Optional[Any] = None
+
+    for name, start_f, end_f, it in clips:
+        if start_f == cut_start_f:
+            return it
+        diff = abs(start_f - cut_start_f)
+        if diff <= 2:
+            name_rank = 0 if (shot_name and name == shot_name) else 1
+            near_candidates.append((diff, name_rank, start_f, it))
+        elif containing_match is None and start_f <= cut_start_f < end_f:
+            containing_match = it
+
+    if near_candidates:
+        near_candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+        return near_candidates[0][3]
+    return containing_match
+
+
+def find_shot_clips_in_snapshot(
+    tracks_snapshot: List[Tuple[int, List[Tuple[str, int, int, Any]]]],
+    shot,
+    fps: float,
+) -> List[Tuple[int, Any]]:
+    """Match timeline video clips to `shot` by timecode first, falling back to unique clip name."""
+    if not tracks_snapshot or not shot:
+        return []
+    start_tc = str(getattr(shot, "start_tc", "") or "").strip()
+    cut_start_f = timecode_to_frame(start_tc, fps) if start_tc else -1
+    shot_name = getattr(shot, "name", "") or ""
+
+    if cut_start_f >= 0:
+        shot_clips: List[Tuple[int, Any]] = []
+        for trk_idx, clips in tracks_snapshot:
+            matched_item = _match_track_clip_by_timecode(clips, cut_start_f, shot_name)
+            if matched_item is not None:
+                shot_clips.append((trk_idx, matched_item))
+        if shot_clips:
+            return shot_clips
+
+    if not shot_name:
+        return []
+
+    if cut_start_f < 0:
+        fallback_clips: List[Tuple[int, Any]] = []
+        for trk_idx, clips in tracks_snapshot:
+            for name, _start_f, _end_f, it in clips:
+                if name == shot_name:
+                    fallback_clips.append((trk_idx, it))
+                    break
+        return fallback_clips
+
+    name_matches = [
+        (trk_idx, it)
+        for trk_idx, clips in tracks_snapshot
+        for name, _start_f, _end_f, it in clips
+        if name == shot_name
+    ]
+    return name_matches if len(name_matches) == 1 else []
+
+
 def find_shot_clips_on_timeline(timeline, shot, fps: float) -> List[Tuple[int, Any]]:
     """Find all video track clips matching a Shot (skipping previously loaded _comp_v# clips)."""
     if not timeline or not shot:
         return []
-    cut_start_f = timecode_to_frame(shot.start_tc, fps) if shot.start_tc else -1
-    shot_clips: List[Tuple[int, Any]] = []
-    track_count = int(timeline.GetTrackCount("video") or 0)
-    for trk_idx in range(1, track_count + 1):
-        items = timeline.GetItemListInTrack("video", trk_idx) or []
-        for it in items:
-            name = it.GetName() or ""
-            if re.search(r"_comp_v\d+", name, re.I):
-                continue
-            if cut_start_f >= 0 and abs(int(it.GetStart()) - cut_start_f) <= 2:
-                shot_clips.append((trk_idx, it))
-                break
-            elif shot.name and name == shot.name:
-                shot_clips.append((trk_idx, it))
-                break
-            elif cut_start_f >= 0 and (int(it.GetStart()) <= cut_start_f < int(it.GetEnd())):
-                shot_clips.append((trk_idx, it))
-                break
-    return shot_clips
+    return find_shot_clips_in_snapshot(snapshot_timeline_video_clips(timeline), shot, fps)
 
 
 def find_timeline_comp_version(timeline, start_frame: int, seq: str, shot_code: str) -> Tuple[str, int]:
@@ -566,11 +739,12 @@ def find_timeline_comp_version(timeline, start_frame: int, seq: str, shot_code: 
 
     for trk_idx in range(track_count, 0, -1):
         for item in (timeline.GetItemListInTrack("video", trk_idx) or []):
-            if int(item.GetStart()) <= start_frame < int(item.GetEnd()) or abs(int(item.GetStart()) - start_frame) <= 2:
-                c_name = (item.GetName() or "").lower()
-                if prefix_dash in c_name or prefix_under in c_name:
-                    m = re.search(r"_(v\d{3,4})\b", c_name, re.IGNORECASE)
-                    if m:
+            c_name = (item.GetName() or "").lower()
+            if prefix_dash in c_name or prefix_under in c_name:
+                m = _COMP_VERSION_RE.search(c_name)
+                if m:
+                    start_f = int(item.GetStart())
+                    if start_f <= start_frame < int(item.GetEnd()) or abs(start_f - start_frame) <= 2:
                         return m.group(1), trk_idx
     return "", -1
 
@@ -584,12 +758,14 @@ def jump_playhead_to_shot(resolve, shot, timeline_name: str = "") -> Tuple[bool,
     project = get_current_project(resolve)
     if not project:
         return False, "No active DaVinci Resolve project.", False
+    tl_name = str(timeline_name or "").strip()
     curr_tl = project.GetCurrentTimeline()
-    if timeline_name and (not curr_tl or curr_tl.GetName() != timeline_name):
-        target_tl = get_timeline_by_name(project, timeline_name)
-        if target_tl:
-            project.SetCurrentTimeline(target_tl)
-            curr_tl = target_tl
+    if tl_name and (not curr_tl or curr_tl.GetName() != tl_name):
+        target_tl = get_timeline_by_name(project, tl_name)
+        if not target_tl:
+            return False, f"Timeline '{tl_name}' not found in DaVinci Resolve.", False
+        project.SetCurrentTimeline(target_tl)
+        curr_tl = target_tl
 
     if not curr_tl:
         return False, "No active timeline in DaVinci Resolve.", False
@@ -777,7 +953,6 @@ def save_resolve_comp_scenefiles(
     if not vfx_project or not repo or not shot:
         return ""
     task_dir = os.path.join(repo.get_shot_dir(vfx_project, shot.shot_id), "scenes", "Compositing")
-    os.makedirs(task_dir, exist_ok=True)
 
     base_name = f"{format_shot_id(shot.seq, shot.shot)}_comp_{version}"
     saved_scene_path = ""
@@ -785,6 +960,7 @@ def save_resolve_comp_scenefiles(
     if timeline:
         drt_path = os.path.join(task_dir, f"{base_name}.drt")
         try:
+            os.makedirs(task_dir, exist_ok=True)
             export_type = getattr(resolve, "EXPORT_DRT", 0)
             timeline.Export(drt_path, export_type)
             if os.path.isfile(drt_path):
@@ -799,6 +975,7 @@ def save_resolve_comp_scenefiles(
             if int(it.GetFusionCompCount() or 0) > 0:
                 f_comp = it.GetFusionCompByIndex(1)
                 if f_comp:
+                    os.makedirs(task_dir, exist_ok=True)
                     comp_path = os.path.join(task_dir, f"{base_name}.comp")
                     f_comp.Save(comp_path)
                     if os.path.isfile(comp_path) and not saved_scene_path:
@@ -813,6 +990,22 @@ def save_resolve_comp_scenefiles(
             comment="Rendered as Comp from DaVinci Resolve",
             artist=artist or _default_username(),
         )
+    else:
+        vfx_root_norm = os.path.normcase(os.path.normpath(vfx_project.vfx_root or ""))
+        cur_dir = os.path.normpath(task_dir)
+        while cur_dir and os.path.normcase(cur_dir) != vfx_root_norm:
+            if os.path.isdir(cur_dir):
+                try:
+                    if not os.listdir(cur_dir):
+                        os.rmdir(cur_dir)
+                    else:
+                        break
+                except OSError:
+                    break
+            parent = os.path.dirname(cur_dir)
+            if not parent or parent == cur_dir:
+                break
+            cur_dir = parent
     return saved_scene_path
 
 
@@ -930,6 +1123,19 @@ def calculate_trimmed_range(
     return src_in, src_out
 
 
+def has_clip_at_frame(timeline, track_index: int, start_frame: int, tolerance: int = 2) -> bool:
+    """Return True if any clip on `track_index` occupies or starts near `start_frame`."""
+    if not timeline:
+        return False
+    target_f = int(start_frame)
+    for item in (timeline.GetItemListInTrack("video", int(track_index)) or []):
+        s_f = int(item.GetStart())
+        e_f = int(item.GetEnd())
+        if abs(s_f - target_f) <= tolerance or s_f <= target_f < e_f:
+            return True
+    return False
+
+
 def load_media_item_to_timeline(
     resolve,
     timeline,
@@ -938,10 +1144,13 @@ def load_media_item_to_timeline(
     target_trk: int,
     trim_handles: bool = True,
     is_latest: bool = True,
+    bin_root: Optional[str] = None,
+    replace_existing: bool = True,
 ) -> bool:
     """
-    Import a `MediaItem` into Media Pool (`VFX_Comps/<SEQ>/<SHOT>`) and place it onto
-    `timeline` at `shot.start_tc` on `target_trk` with optional handle trimming.
+    Import any playable `MediaItem` (comp, plate, preview, matte, or playable asset)
+    into Media Pool (`<bin_root>/<SEQ>/<SHOT>`) and place it onto `timeline` at
+    `shot.start_tc` on `target_trk` with optional handle trimming.
     """
     resolve_project = get_current_project(resolve)
     if not resolve_project or not timeline or not shot or not media_item:
@@ -962,27 +1171,58 @@ def load_media_item_to_timeline(
         (timecode_to_frame(shot.end_tc, fps) - cut_start_f) if shot.end_tc else 0
     )
 
-    comps_bin = get_or_create_media_pool_folder(media_pool, root_folder, "VFX_Comps")
+    if bin_root:
+        eff_bin_root = bin_root
+    else:
+        item_cat = (getattr(media_item, "category", "media") or "media").strip().lower()
+        item_ident = (getattr(media_item, "identifier", "") or "").strip().lower()
+        eff_bin_root = "VFX_Comps" if (item_cat == "media" and item_ident == "comp") else "VFX_Assets"
+
+    comps_bin = get_or_create_media_pool_folder(media_pool, root_folder, eff_bin_root)
     seq_bin = get_or_create_media_pool_folder(media_pool, comps_bin, shot.seq)
     shot_bin = get_or_create_media_pool_folder(media_pool, seq_bin, shot.shot)
     media_pool.SetCurrentFolder(shot_bin)
 
     is_seq = bool(getattr(media_item, "is_sequence", False))
-    if is_seq:
-        seq_pattern = getattr(media_item, "nuke_pattern", "") or getattr(media_item, "first_file_path", "")
+    seq_start = int(getattr(media_item, "start_frame", DEFAULT_START_FRAME))
+    seq_end = int(getattr(media_item, "end_frame", DEFAULT_START_FRAME))
+    frame_cnt = int(getattr(media_item, "frame_count", 1) or 1)
+    single_path = getattr(media_item, "first_file_path", "")
+
+    imported_as_seq = False
+    if is_seq and frame_cnt > 1 and seq_start != seq_end:
+        seq_pattern = getattr(media_item, "nuke_pattern", "") or single_path
         seq_pattern = os.path.normpath(seq_pattern) if seq_pattern else ""
-        imported = media_pool.ImportMedia(
-            [
-                {
-                    "FilePath": seq_pattern,
-                    "StartIndex": int(getattr(media_item, "start_frame", DEFAULT_START_FRAME)),
-                    "EndIndex": int(getattr(media_item, "end_frame", DEFAULT_START_FRAME)),
-                }
-            ]
+        imported = (
+            media_pool.ImportMedia(
+                [
+                    {
+                        "FilePath": seq_pattern,
+                        "StartIndex": seq_start,
+                        "EndIndex": seq_end,
+                    }
+                ]
+            )
+            if seq_pattern
+            else None
         )
+        imported_as_seq = bool(imported)
     else:
-        single_path = getattr(media_item, "first_file_path", "")
         imported = media_pool.ImportMedia([single_path]) if single_path else None
+        if not imported and is_seq:
+            seq_pattern = getattr(media_item, "nuke_pattern", "") or single_path
+            seq_pattern = os.path.normpath(seq_pattern) if seq_pattern else ""
+            if seq_pattern:
+                imported = media_pool.ImportMedia(
+                    [
+                        {
+                            "FilePath": seq_pattern,
+                            "StartIndex": seq_start,
+                            "EndIndex": seq_end,
+                        }
+                    ]
+                )
+                imported_as_seq = bool(imported)
 
     if not imported:
         return False
@@ -991,7 +1231,7 @@ def load_media_item_to_timeline(
     try:
         clip_start_frame = int(mpi.GetClipProperty("Start"))
     except Exception:
-        clip_start_frame = int(getattr(media_item, "start_frame", 0)) if is_seq else 0
+        clip_start_frame = seq_start if imported_as_seq else 0
 
     try:
         total_clip_frames = int(mpi.GetClipProperty("Frames") or getattr(media_item, "frame_count", 0) or cut_dur_f)
@@ -1006,16 +1246,17 @@ def load_media_item_to_timeline(
         trim_handles=trim_handles,
     )
 
-    existing_items_on_trk = [
-        item
-        for item in (timeline.GetItemListInTrack("video", int(target_trk)) or [])
-        if abs(int(item.GetStart()) - cut_start_f) <= 2
-    ]
-    if existing_items_on_trk and hasattr(timeline, "DeleteClips"):
-        try:
-            timeline.DeleteClips(existing_items_on_trk)
-        except Exception:
-            pass
+    if replace_existing:
+        existing_items_on_trk = [
+            item
+            for item in (timeline.GetItemListInTrack("video", int(target_trk)) or [])
+            if abs(int(item.GetStart()) - cut_start_f) <= 2
+        ]
+        if existing_items_on_trk and hasattr(timeline, "DeleteClips"):
+            try:
+                timeline.DeleteClips(existing_items_on_trk)
+            except Exception:
+                pass
 
     clip_info = [
         {
@@ -1108,6 +1349,19 @@ def format_shot_marker_note(shot, marker_fields: Optional[List[str]] = None) -> 
     return "\n".join(lines)
 
 
+def _marker_color_for_status(status: str) -> str:
+    st_low = (status or "").strip().lower()
+    if st_low in ("approved", "final"):
+        return "Green"
+    if st_low in ("review", "client review"):
+        return "Cyan"
+    if st_low in ("wip", "in progress"):
+        return "Yellow"
+    if st_low in ("omit", "hold", "blocked"):
+        return "Red"
+    return "Lemon"
+
+
 def update_shot_vfx_marker(
     resolve,
     shot,
@@ -1119,7 +1373,8 @@ def update_shot_vfx_marker(
         project = get_current_project(resolve)
         if not project:
             return False
-        tl = get_timeline_by_name(project, timeline_name) or project.GetCurrentTimeline()
+        tl_name = str(timeline_name or "").strip()
+        tl = get_timeline_by_name(project, tl_name) if tl_name else project.GetCurrentTimeline()
         if not tl or not shot or not shot.shot_id or not shot.start_tc:
             return False
 
@@ -1128,18 +1383,7 @@ def update_shot_vfx_marker(
         if frame_id < 0:
             return False
 
-        st_low = (shot.status or "").strip().lower()
-        if st_low in ("approved", "final"):
-            marker_color = "Green"
-        elif st_low in ("review", "client review"):
-            marker_color = "Cyan"
-        elif st_low in ("wip", "in progress"):
-            marker_color = "Yellow"
-        elif st_low in ("omit", "hold", "blocked"):
-            marker_color = "Red"
-        else:
-            marker_color = "Lemon"
-
+        marker_color = _marker_color_for_status(shot.status)
         marker_note = format_shot_marker_note(shot, marker_fields=marker_fields)
 
         for f_id, m_info in list((tl.GetMarkers() or {}).items()):
@@ -1158,15 +1402,65 @@ def sync_shots_vfx_markers(
     shots: List[Any],
     marker_fields: Optional[List[str]] = None,
 ) -> Tuple[int, int]:
-    """Batch-sync VFX timeline markers for `shots`. Returns (updated_count, skipped_count)."""
+    """Batch-sync VFX timeline markers for `shots` using cached timelines & markers. Returns (updated, skipped)."""
+    if not shots:
+        return 0, 0
+    project = get_current_project(resolve)
+    if not project:
+        return 0, len(shots)
+
+    tl_map = build_timeline_map(project)
+    curr_tl = project.GetCurrentTimeline()
+    # Cache per-timeline (fps, start_frame, markers_dict)
+    tl_cache: Dict[str, Tuple[Any, float, int, Dict[int, Dict[str, Any]]]] = {}
+
     updated = 0
     skipped = 0
-    for s in (shots or []):
-        tl_name = ""
-        if vfx_project and s.seq and s.seq in vfx_project.sequences:
-            tl_name = vfx_project.sequences[s.seq].timeline or ""
-        if update_shot_vfx_marker(resolve, s, timeline_name=tl_name, marker_fields=marker_fields):
-            updated += 1
-        else:
+    for s in shots:
+        if not s or not s.shot_id or not s.start_tc:
+            skipped += 1
+            continue
+        tl_name = str(getattr(s, "timeline", "") or "").strip()
+        if not tl_name and vfx_project and hasattr(vfx_project, "get_shot_timeline"):
+            tl_name = vfx_project.get_shot_timeline(s)
+        tl = tl_map.get(tl_name) if tl_name else curr_tl
+        if not tl:
+            skipped += 1
+            continue
+
+        tl_key = (tl.GetName() if hasattr(tl, "GetName") else "") or tl_name or "__current__"
+        cached = tl_cache.get(tl_key)
+        if cached is None:
+            fps = get_timeline_fps(tl)
+            tl_start = int(tl.GetStartFrame() or 0)
+            raw_markers = tl.GetMarkers() or {}
+            markers = {int(k): v for k, v in raw_markers.items()}
+            cached = (tl, fps, tl_start, markers)
+            tl_cache[tl_key] = cached
+
+        _, fps, tl_start, markers = cached
+        frame_id = int(timecode_to_frame(s.start_tc, fps) - tl_start)
+        if frame_id < 0:
+            skipped += 1
+            continue
+
+        try:
+            to_delete = [
+                f_id for f_id, m_info in markers.items()
+                if (m_info or {}).get("name") == s.shot_id or f_id == frame_id
+            ]
+            for f_id in to_delete:
+                tl.DeleteMarkerAtFrame(f_id)
+                markers.pop(f_id, None)
+
+            marker_color = _marker_color_for_status(s.status)
+            marker_note = format_shot_marker_note(s, marker_fields=marker_fields)
+            if tl.AddMarker(frame_id, marker_color, s.shot_id, marker_note, 1):
+                markers[frame_id] = {"name": s.shot_id, "color": marker_color, "note": marker_note}
+                updated += 1
+            else:
+                skipped += 1
+        except Exception as ex:
+            print(f"Failed to update VFX marker for {getattr(s, 'shot_id', '?')}: {ex}")
             skipped += 1
     return updated, skipped

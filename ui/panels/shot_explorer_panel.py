@@ -18,6 +18,7 @@ from qtpy.QtWidgets import (
     QComboBox,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLineEdit,
     QMenu,
     QTableView,
@@ -25,9 +26,9 @@ from qtpy.QtWidgets import (
     QWidget,
 )
 
-from config import DEFAULT_STATUSES
+from config import COMMON_FPS_PRESETS, DEFAULT_STATUSES
 from core.io.google_sheets import get_status_counts
-from core.models import Project, PropertyType, Shot, ShotProperty
+from core.models import Project, PropertyType, Shot, ShotProperty, parse_fps_value
 from core.models.project import resolve_shot_thumb_path
 from core.storage import ProjectRepository
 from tools import ToolRegistry
@@ -48,6 +49,7 @@ _DELEGATE_PROP_TYPES = frozenset({
     PropertyType.PEOPLE,
     PropertyType.DATE,
     PropertyType.CHECKBOX,
+    PropertyType.FPS,
 })
 
 _BOLD_FONT = QFont("Segoe UI", 10, QFont.Bold)
@@ -65,6 +67,7 @@ class ShotTableModel(QAbstractTableModel):
         self._shots: List[Shot] = []
         self._visible_props: List[ShotProperty] = []
         self._thumb_dir: str = ""
+        self._default_fps: float = 24.0
         self._row_by_id: Dict[str, int] = {}
         self._haystacks: List[str] = []
         self._notes_col: int = 3
@@ -74,11 +77,13 @@ class ShotTableModel(QAbstractTableModel):
         shots: List[Shot],
         visible_props: List[ShotProperty],
         thumb_dir: str = "",
+        default_fps: float = 24.0,
     ) -> None:
         self.beginResetModel()
         self._shots = list(shots or [])
         self._visible_props = list(visible_props or [])
         self._thumb_dir = thumb_dir or ""
+        self._default_fps = float(default_fps or 24.0)
         if self._thumb_dir:
             vfx_root = os.path.dirname(os.path.normpath(self._thumb_dir))
             for s in self._shots:
@@ -92,7 +97,8 @@ class ShotTableModel(QAbstractTableModel):
     @staticmethod
     def _build_haystack(s: Shot) -> str:
         custom_vals = " ".join(str(v) for v in s.custom_fields.values()) if s.custom_fields else ""
-        return f"{s.shot_id} {s.name} {s.status} {s.assign} {s.notes} {custom_vals}".lower()
+        fps_tok = f"{s.fps:g}fps {s.fps:g}" if s.fps > 0 else ""
+        return f"{s.shot_id} {s.name} {s.status} {s.assign} {s.notes} {fps_tok} {custom_vals}".lower()
 
     def refresh_haystack(self, row: int) -> None:
         if 0 <= row < len(self._shots):
@@ -207,8 +213,14 @@ class ShotTableModel(QAbstractTableModel):
                 return val
             if role in (Qt.DisplayRole, Qt.EditRole):
                 return val
-            if role == Qt.ToolTipRole and val:
-                return val
+            if role == Qt.ToolTipRole:
+                if prop.prop_type == PropertyType.FPS:
+                    s_fps = parse_fps_value(val)
+                    if s_fps > 0:
+                        return f"{s_fps:g} fps (shot override)"
+                    return f"Project Default ({self._default_fps:g} fps)"
+                if val:
+                    return val
         return None
 
     def setData(self, index: QModelIndex, value, role: int = Qt.EditRole) -> bool:
@@ -236,6 +248,11 @@ class ShotTableModel(QAbstractTableModel):
             if old_val == new_val:
                 return False
             s.set_field(prop.storage_key, new_val)
+            if prop.key == "fps":
+                dur = s.duration_int
+                if dur > 0:
+                    eff_fps = s.fps if s.fps > 0 else self._default_fps
+                    s.duration = f"{dur} ({dur / max(1.0, eff_fps):.2f}s)"
             self.refresh_haystack(row)
             self.dataChanged.emit(index, index, [Qt.DisplayRole, Qt.EditRole, PROP_VALUE_ROLE, Qt.ToolTipRole])
             return True
@@ -518,6 +535,9 @@ class ShotExplorerPanel(QWidget):
             if prop.prop_type == PropertyType.CHECKBOX:
                 sh_hdr.setSectionResizeMode(c_idx, QHeaderView.Interactive)
                 self.shot_table.setColumnWidth(c_idx, 68)
+            elif prop.prop_type == PropertyType.FPS:
+                sh_hdr.setSectionResizeMode(c_idx, QHeaderView.Interactive)
+                self.shot_table.setColumnWidth(c_idx, 96)
             elif prop.prop_type in (PropertyType.STATUS, PropertyType.SELECT, PropertyType.DATE):
                 sh_hdr.setSectionResizeMode(c_idx, QHeaderView.Interactive)
                 self.shot_table.setColumnWidth(c_idx, 122)
@@ -547,7 +567,8 @@ class ShotExplorerPanel(QWidget):
             self._visible_props = []
 
         t_dir = self._project.thumbnails_dir if self._project else ""
-        self._model.set_data(self._shots, self._visible_props, thumb_dir=t_dir)
+        def_fps = float(self._project.fps or 24.0) if self._project else 24.0
+        self._model.set_data(self._shots, self._visible_props, thumb_dir=t_dir, default_fps=def_fps)
         self._configure_columns()
         self._apply_shot_filter()
         self._updating_ui = False
@@ -667,6 +688,46 @@ class ShotExplorerPanel(QWidget):
         self._proxy.invalidateFilter()
         self.shot_data_changed.emit()
 
+    def _on_batch_set_fps(self, fps_val: float):
+        selected = self.selected_shots()
+        if not selected:
+            return
+        proj_fps = float(self._project.fps or 24.0) if self._project else 24.0
+        clean_fps = round(float(fps_val), 3) if float(fps_val or 0.0) > 0.0 else 0.0
+        self._updating_ui = True
+        updated_rows: List[int] = []
+        for s in selected:
+            s.fps = clean_fps
+            dur = s.duration_int
+            if dur > 0:
+                eff_fps = s.fps if s.fps > 0 else proj_fps
+                s.duration = f"{dur} ({dur / max(1.0, eff_fps):.2f}s)"
+            r = self._model.row_for_shot_id(s.shot_id)
+            if r >= 0:
+                updated_rows.append(r)
+        self._model.notify_rows_updated(updated_rows)
+        self._updating_ui = False
+        self._proxy.invalidateFilter()
+        self.shot_data_changed.emit()
+
+    def _on_batch_set_custom_fps(self):
+        selected = self.selected_shots()
+        if not selected:
+            return
+        proj_fps = float(self._project.fps or 24.0) if self._project else 24.0
+        init_fps = selected[0].fps if selected[0].fps > 0 else proj_fps
+        val, ok = QInputDialog.getDouble(
+            self,
+            "Custom Frame Rate",
+            "Frame Rate (FPS):",
+            init_fps,
+            1.0,
+            1000.0,
+            3,
+        )
+        if ok and val > 0.0:
+            self._on_batch_set_fps(val)
+
     def _on_selection_changed(self, *_args):
         if self._updating_ui:
             return
@@ -719,6 +780,20 @@ class ShotExplorerPanel(QWidget):
                     artist_menu.addSeparator()
                 act_un = artist_menu.addAction("Unassigned")
                 act_un.triggered.connect(lambda: self._on_batch_set_artist(""))
+
+                # Frame Rate (FPS) submenu
+                fps_menu = menu.addMenu(f"Set FPS{label_suffix}")
+                fps_menu.setStyleSheet(get_active_stylesheet())
+                proj_fps = float(self._project.fps or 24.0)
+                act_fps_def = fps_menu.addAction(f"Project Default ({proj_fps:g} fps)")
+                act_fps_def.triggered.connect(lambda: self._on_batch_set_fps(0.0))
+                fps_menu.addSeparator()
+                for label, preset_val in COMMON_FPS_PRESETS:
+                    act_f = fps_menu.addAction(label)
+                    act_f.triggered.connect(lambda _=False, val=preset_val: self._on_batch_set_fps(val))
+                fps_menu.addSeparator()
+                act_fps_custom = fps_menu.addAction("Custom FPS...")
+                act_fps_custom.triggered.connect(self._on_batch_set_custom_fps)
 
             act_dcc = menu.addAction("Open in DCC Launcher")
             act_dcc.triggered.connect(self.open_in_dcc_launcher_requested.emit)

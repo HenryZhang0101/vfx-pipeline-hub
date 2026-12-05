@@ -12,6 +12,8 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
+import threading
 from typing import Any, Dict, List, Optional, Tuple
 
 from config import (
@@ -190,52 +192,56 @@ def extract_thumbnail_png(
         return False
 
     out_dir = os.path.dirname(os.path.abspath(output_png))
-    os.makedirs(out_dir, exist_ok=True)
-    tmp_png = f"{output_png}.tmp.{os.getpid()}.png"
+    final_tmp = f"{output_png}.tmp.{os.getpid()}.{threading.get_ident()}.png"
 
     ext = os.path.splitext(source_path)[1].lower()
     ok = False
     try:
-        # 1. Fast path for standard 8-bit image formats via Pillow
-        if not is_movie and ext in PILLOW_DIRECT_EXTS:
-            ok = _extract_with_pillow(source_path, tmp_png, width)
+        with tempfile.TemporaryDirectory(prefix="vfx_thumb_") as tmpdir:
+            work_tmp = os.path.join(tmpdir, "thumb.png")
 
-        # 2. FFmpeg path for EXR, DPX, movies, or Pillow fallback
-        if not ok:
-            ffmpeg_exe = get_ffmpeg_bin()
-            if ffmpeg_exe and (os.path.isfile(ffmpeg_exe) or shutil.which(ffmpeg_exe)):
-                scale_expr = f"scale='min({width},iw)':-2:flags=lanczos"
-                if ext == ".exr":
-                    # Gentle gamma lift so linear EXRs are legible as sRGB thumbnails
-                    vf_primary = f"{scale_expr},eq=gamma=2.2"
-                    vf_fallback = scale_expr
-                else:
-                    vf_primary = scale_expr
-                    vf_fallback = scale_expr
+            # 1. Fast path for standard 8-bit image formats via Pillow
+            if not is_movie and ext in PILLOW_DIRECT_EXTS:
+                ok = _extract_with_pillow(source_path, work_tmp, width)
 
-                seek_candidates: List[Optional[float]] = [None]
-                if is_movie or ext in MOVIE_EXTS:
-                    dur = _probe_video_duration(source_path)
-                    if dur > 0.2:
-                        seek_candidates = [dur * 0.5, dur * 0.25, None]
+            # 2. FFmpeg path for EXR, DPX, movies, or Pillow fallback
+            if not ok:
+                ffmpeg_exe = get_ffmpeg_bin()
+                if ffmpeg_exe and (os.path.isfile(ffmpeg_exe) or shutil.which(ffmpeg_exe)):
+                    scale_expr = f"scale='min({width},iw)':-2:flags=lanczos"
+                    if ext == ".exr":
+                        # Gentle gamma lift so linear EXRs are legible as sRGB thumbnails
+                        vf_primary = f"{scale_expr},eq=gamma=2.2"
+                        vf_fallback = scale_expr
+                    else:
+                        vf_primary = scale_expr
+                        vf_fallback = scale_expr
 
-                for seek in seek_candidates:
-                    if _run_ffmpeg_frame(ffmpeg_exe, source_path, tmp_png, vf_primary, seek_sec=seek):
-                        ok = True
-                        break
-                    if vf_fallback != vf_primary:
-                        if _run_ffmpeg_frame(ffmpeg_exe, source_path, tmp_png, vf_fallback, seek_sec=seek):
+                    seek_candidates: List[Optional[float]] = [None]
+                    if is_movie or ext in MOVIE_EXTS:
+                        dur = _probe_video_duration(source_path)
+                        if dur > 0.2:
+                            seek_candidates = [dur * 0.5, dur * 0.25, None]
+
+                    for seek in seek_candidates:
+                        if _run_ffmpeg_frame(ffmpeg_exe, source_path, work_tmp, vf_primary, seek_sec=seek):
                             ok = True
                             break
+                        if vf_fallback != vf_primary:
+                            if _run_ffmpeg_frame(ffmpeg_exe, source_path, work_tmp, vf_fallback, seek_sec=seek):
+                                ok = True
+                                break
 
-        if ok and os.path.isfile(tmp_png):
-            os.replace(tmp_png, output_png)
-            return True
+            if ok and os.path.isfile(work_tmp) and os.path.getsize(work_tmp) > 0:
+                os.makedirs(out_dir, exist_ok=True)
+                shutil.copy2(work_tmp, final_tmp)
+                os.replace(final_tmp, output_png)
+                return True
         return False
     finally:
-        if os.path.isfile(tmp_png):
+        if os.path.isfile(final_tmp):
             try:
-                os.remove(tmp_png)
+                os.remove(final_tmp)
             except OSError:
                 pass
 
@@ -428,7 +434,7 @@ def generate_shot_thumbnail(
         return None
 
     os.makedirs(os.path.dirname(shot_png), exist_ok=True)
-    tmp_png = f"{shot_png}.tmp.{os.getpid()}.png"
+    tmp_png = f"{shot_png}.tmp.{os.getpid()}.{threading.get_ident()}.png"
     try:
         shutil.copy2(media_png, tmp_png)
         os.replace(tmp_png, shot_png)

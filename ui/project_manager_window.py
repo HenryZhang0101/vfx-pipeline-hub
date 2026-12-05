@@ -332,7 +332,6 @@ class ProjectManagerWindow(QMainWindow):
 
         if dlg.initial_sequence:
             project.get_or_create_sequence(dlg.initial_sequence)
-            os.makedirs(os.path.join(project.vfx_root, dlg.initial_sequence), exist_ok=True)
 
         self.repo.save(project)
         if dlg.create_excel and not os.path.exists(project.default_excel_path):
@@ -341,6 +340,7 @@ class ProjectManagerWindow(QMainWindow):
                 project.all_shots(),
                 thumb_dir=project.thumbnails_dir,
                 project_name=project.name,
+                default_fps=project.fps,
             )
 
         self.project_bar.select_or_insert(dlg.root_dir)
@@ -473,6 +473,7 @@ class ProjectManagerWindow(QMainWindow):
             default_handles=self.project.default_handles,
             project_resolution=self.project.resolution,
             resolution_presets=self.project.resolution_presets,
+            project_fps=self.project.fps,
         )
         if dlg.exec_() == QDialog.Accepted:
             dur = dlg.end_frame - dlg.start_frame + 1
@@ -482,7 +483,10 @@ class ProjectManagerWindow(QMainWindow):
             if sh_obj:
                 if not sh_obj.name:
                     sh_obj.name = f"{full_sid}_plate"
-                sh_obj.duration = f"{dur} ({dur / max(1.0, self.project.fps):.2f}s)"
+                if dlg.fps > 0:
+                    sh_obj.fps = round(float(dlg.fps), 3)
+                eff_fps = self.project.effective_shot_fps(sh_obj)
+                sh_obj.duration = f"{dur} ({dur / max(1.0, eff_fps):.2f}s)"
                 sh_obj.handles = str(dlg.handles)
                 if dlg.resolution:
                     sh_obj.resolution = dlg.resolution
@@ -496,8 +500,10 @@ class ProjectManagerWindow(QMainWindow):
         if not self.current_shot or not self.project:
             return
         shot_dir = self.repo.get_shot_dir(self.project, self.current_shot.shot_id)
-        os.makedirs(shot_dir, exist_ok=True)
-        open_path_in_os(shot_dir)
+        if os.path.isdir(shot_dir):
+            open_path_in_os(shot_dir)
+        else:
+            self.statusBar().showMessage(f"Shot folder does not exist yet: {shot_dir}")
 
     def _on_open_project_folder(self):
         if not self.project or not self.project.root_dir:
@@ -646,8 +652,15 @@ class ProjectManagerWindow(QMainWindow):
             if self.current_shot
             else self.project.exports_dir
         )
-        os.makedirs(exp_dir, exist_ok=True)
-        open_path_in_os(exp_dir)
+        if os.path.isdir(exp_dir):
+            open_path_in_os(exp_dir)
+        elif exp_dir != self.project.exports_dir and os.path.isdir(self.project.exports_dir):
+            open_path_in_os(self.project.exports_dir)
+            self.statusBar().showMessage(
+                f"No export folder for {self.current_shot.shot_id} yet — opened {self.project.exports_dir}"
+            )
+        else:
+            self.statusBar().showMessage(f"Export folder does not exist yet: {exp_dir}")
 
     # =========================================================================
     # DJV PLAYBACK & SEND TO CLIENT
@@ -669,9 +682,11 @@ class ProjectManagerWindow(QMainWindow):
             open_path_in_os(paths[0])
             return
 
+        primary_shot = self.project.get_shot(found[0][0]) if found else selected_shots[0]
+        eff_fps = self.project.effective_shot_fps(primary_shot)
         ok, msg = djv.play_media_list(
             paths,
-            speed=self.project.fps,
+            speed=eff_fps,
             ocio_config=self.project.effective_ocio_config,
         )
         if not ok:

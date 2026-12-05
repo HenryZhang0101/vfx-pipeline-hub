@@ -8,6 +8,7 @@ from core.models.property import (
     PropertyType,
     ShotProperty,
     default_artist_property,
+    default_fps_property,
     default_status_property,
     slugify_property_key,
 )
@@ -281,6 +282,24 @@ class Project:
                 return removed
         return None
 
+    def get_shot_timeline(self, shot: Optional[Shot]) -> str:
+        """Returns the Resolve timeline assigned to `shot`, or empty string."""
+        if not shot:
+            return ""
+        return str(getattr(shot, "timeline", "") or "").strip()
+
+    def all_timelines(self) -> List[str]:
+        """Returns sorted unique Resolve timeline names across all sequences and shots."""
+        tls = set()
+        for seq in self.sequences.values():
+            for t in seq.timelines:
+                if t:
+                    tls.add(t)
+        for sh in self.all_shots():
+            if sh.timeline:
+                tls.add(sh.timeline)
+        return sorted(tls)
+
     def all_shots(self) -> List[Shot]:
         shots: List[Shot] = []
         for seq_key in sorted(self.sequences.keys()):
@@ -288,9 +307,20 @@ class Project:
         return shots
 
     def replace_shots(self, shots: List[Shot]) -> None:
+        preserved_meta = {
+            k: (list(seq.timelines), seq.edl_path)
+            for k, seq in self.sequences.items()
+        }
         self.sequences.clear()
         for shot in shots:
             self.add_shot(shot)
+        for seq_key, (tls, edl_path) in preserved_meta.items():
+            seq_obj = self.sequences.get(seq_key)
+            if seq_obj is not None:
+                if edl_path and not seq_obj.edl_path:
+                    seq_obj.edl_path = edl_path
+                if not seq_obj.timelines and tls:
+                    seq_obj.timelines = tls
 
     def add_artist(self, artist: Artist) -> None:
         if artist.name:
@@ -310,18 +340,25 @@ class Project:
         return items
 
     def _ensure_builtin_properties(self) -> None:
-        """Guarantees built-in Status ('status') and Artist ('assign') properties exist."""
+        """Guarantees built-in Status ('status'), Artist ('assign'), and FPS ('fps') properties exist."""
         has_status = any(p.key == "status" for p in self.shot_properties)
         has_artist = any(p.key == "assign" for p in self.shot_properties)
+        has_fps = any(p.key == "fps" for p in self.shot_properties)
         if not has_artist:
             self.shot_properties.insert(0, default_artist_property())
         if not has_status:
             self.shot_properties.insert(0, default_status_property())
+        if not has_fps:
+            assign_idx = next((i for i, p in enumerate(self.shot_properties) if p.key == "assign"), -1)
+            insert_at = assign_idx + 1 if assign_idx >= 0 else min(2, len(self.shot_properties))
+            self.shot_properties.insert(insert_at, default_fps_property())
         for p in self.shot_properties:
-            if p.key in ("status", "assign"):
+            if p.key in ("status", "assign", "fps"):
                 p.builtin = True
             if p.key == "status" and not p.options:
                 p.options = default_status_property().options
+            if p.key == "fps":
+                p.prop_type = PropertyType.FPS
 
     @property
     def shot_custom_fields(self) -> List[str]:
@@ -374,6 +411,24 @@ class Project:
             self._ensure_builtin_properties()
             prop = self.get_property("assign")
         return prop  # type: ignore[return-value]
+
+    def get_fps_property(self) -> ShotProperty:
+        prop = self.get_property("fps")
+        if prop is None:
+            self._ensure_builtin_properties()
+            prop = self.get_property("fps")
+        return prop  # type: ignore[return-value]
+
+    def effective_shot_fps(self, shot: Optional[Shot] = None) -> float:
+        """Return the shot's explicit FPS override, or fall back to the project Default FPS."""
+        if shot is not None:
+            try:
+                s_fps = float(getattr(shot, "fps", 0.0) or 0.0)
+                if s_fps > 0.0:
+                    return s_fps
+            except (TypeError, ValueError):
+                pass
+        return float(self.fps or 24.0)
 
     def get_artist_color(self, name: str) -> str:
         name_clean = (name or "").strip()

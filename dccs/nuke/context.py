@@ -1,11 +1,15 @@
 """Pure-Python project/shot context detection and output path builder for Nuke."""
 
 from dataclasses import dataclass
+import json
 import os
 import re
+import shutil
+import subprocess
+import sys
 from typing import Optional, Tuple
 
-from config import DEFAULT_COMP_IDENTIFIER, DEFAULT_VERSION, load_user_settings
+from config import DEFAULT_COMP_IDENTIFIER, DEFAULT_VERSION, get_ffprobe_bin, load_user_settings
 from core.models import Project
 from core.storage import ProjectRepository
 from core.timecode import format_shot_id, split_shot_id
@@ -20,7 +24,93 @@ VERSION_MODES = (
     VERSION_MODE_MANUAL,
 )
 
-MOVIE_FILE_TYPES = {"mov", "mp4", "mxf", "avi"}
+MOVIE_FILE_TYPES = {"mov", "mp4", "mxf", "avi", "mkv"}
+
+
+def is_movie_file(path: str) -> bool:
+    """Return True if `path` has a container movie file extension."""
+    if not path:
+        return False
+    ext = os.path.splitext(path.strip())[1].lstrip(".").lower()
+    return ext in MOVIE_FILE_TYPES
+
+
+def _parse_fps_ratio(rate_str: str) -> float:
+    """Parse ffprobe frame rate strings like '24000/1001' or '24.0'."""
+    raw = (rate_str or "").strip()
+    if not raw or raw in ("0/0", "0"):
+        return 0.0
+    if "/" in raw:
+        num, den = raw.split("/", 1)
+        try:
+            d = float(den)
+            return float(num) / d if d != 0 else 0.0
+        except (TypeError, ValueError):
+            return 0.0
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def probe_movie_frame_count(file_path: str) -> int:
+    """Probe the total frame count of a movie file via ffprobe (returns 0 on failure)."""
+    raw_path = (file_path or "").strip()
+    if not raw_path:
+        return 0
+    norm_path = os.path.normpath(raw_path)
+    if not os.path.isfile(norm_path):
+        return 0
+
+    ffprobe_bin = get_ffprobe_bin()
+    ffprobe_exe = ffprobe_bin if (ffprobe_bin and os.path.isfile(ffprobe_bin)) else (shutil.which("ffprobe") or "")
+    if not ffprobe_exe:
+        return 0
+
+    cmd = [
+        ffprobe_exe,
+        "-v", "error",
+        "-select_streams", "v:0",
+        "-show_entries", "stream=nb_frames,r_frame_rate,avg_frame_rate,duration",
+        "-show_entries", "format=duration",
+        "-of", "json",
+        norm_path,
+    ]
+    kwargs = {"capture_output": True, "text": True, "timeout": 6}
+    if sys.platform == "win32":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+    try:
+        res = subprocess.run(cmd, **kwargs)
+        if res.returncode != 0 or not res.stdout:
+            return 0
+        data = json.loads(res.stdout)
+        streams = data.get("streams") or []
+        vstream = streams[0] if streams else None
+        if not vstream:
+            return 0
+
+        nb_frames = str(vstream.get("nb_frames") or "").strip()
+        if nb_frames.isdigit() and int(nb_frames) > 0:
+            return int(nb_frames)
+
+        dur_val = 0.0
+        for candidate in (vstream.get("duration"), (data.get("format") or {}).get("duration")):
+            try:
+                parsed = float(candidate)
+                if parsed > 0.0:
+                    dur_val = parsed
+                    break
+            except (TypeError, ValueError):
+                continue
+        fps = _parse_fps_ratio(vstream.get("r_frame_rate") or "") or _parse_fps_ratio(
+            vstream.get("avg_frame_rate") or ""
+        )
+        if dur_val > 0.0 and fps > 0.0:
+            return max(1, int(round(dur_val * fps)))
+    except Exception:
+        return 0
+    return 0
 
 
 @dataclass

@@ -7,11 +7,16 @@ from typing import Any, Dict, List, Optional
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from config import PIPELINE_ROOT, load_user_settings, open_path_in_os
+from config import DEFAULT_START_FRAME, PIPELINE_ROOT, load_user_settings, open_path_in_os
 from core.models import MediaItem, PROPERTY_COLOR_PALETTE, Project
 from core.storage import ProjectRepository
 from core.timecode import format_shot_id, split_shot_id
-from dccs.nuke.context import PipelineContext, resolve_active_context
+from dccs.nuke.context import (
+    PipelineContext,
+    is_movie_file,
+    probe_movie_frame_count,
+    resolve_active_context,
+)
 
 
 def _load_pipeline_theme_module():
@@ -167,20 +172,143 @@ def stamp_read_pipeline_knobs(
         knob.setValue(str(val or ""))
 
 
-def _apply_media_item_to_read(read_node, item: MediaItem) -> None:
-    """Configure a Read node's file, frame range, label, and Pipeline knobs from a MediaItem."""
-    pattern = (item.nuke_pattern or item.first_file_path or "").replace("\\", "/")
-    read_node.knob("file").setValue(pattern)
+def _resolve_shot_start_frame(project: Optional[Project], shot_id: str) -> int:
+    """Resolve the timeline start frame for a shot (project shot -> Nuke Root -> project default -> 1001)."""
+    if project and shot_id:
+        sh = project.get_shot(shot_id)
+        if sh and sh.start_frame:
+            return int(sh.start_frame)
+    try:
+        import nuke  # type: ignore
 
-    if item.is_sequence:
-        sf = int(item.start_frame)
-        ef = int(item.end_frame)
+        return int(nuke.root().firstFrame())
+    except Exception:
+        pass
+    if project and project.default_start_frame:
+        return int(project.default_start_frame)
+    return DEFAULT_START_FRAME
+
+
+def configure_read_node(
+    read_node,
+    file_path: str,
+    is_sequence: bool,
+    start_frame: int = DEFAULT_START_FRAME,
+    end_frame: int = DEFAULT_START_FRAME,
+    timeline_start_frame: Optional[int] = None,
+    preserve_movie_timing: bool = False,
+) -> None:
+    """Configure a Nuke Read node's file, native frame range, and movie start-frame offset."""
+    if read_node is None:
+        return
+
+    pattern = (file_path or "").replace("\\", "/")
+    is_movie = (not is_sequence) and is_movie_file(pattern)
+
+    if is_sequence:
+        sf = int(start_frame)
+        ef = max(sf, int(end_frame))
+        read_node.knob("file").setValue(pattern)
         read_node.knob("first").setValue(sf)
         read_node.knob("last").setValue(ef)
         read_node.knob("origfirst").setValue(sf)
         read_node.knob("origlast").setValue(ef)
         if read_node.knob("origset"):
             read_node.knob("origset").setValue(True)
+        if read_node.knob("frame_mode"):
+            read_node.knob("frame_mode").setValue("expression")
+        if read_node.knob("frame"):
+            read_node.knob("frame").setValue("")
+        return
+
+    prev_mode = str(read_node.knob("frame_mode").value()) if read_node.knob("frame_mode") else "expression"
+    prev_frame = str(read_node.knob("frame").value() or "").strip() if read_node.knob("frame") else ""
+
+    read_node.knob("first").setValue(1)
+    read_node.knob("last").setValue(1)
+    file_knob = read_node.knob("file")
+    file_knob.fromUserText(pattern)
+    from_user_matched = str(file_knob.value() or "").replace("\\", "/") == pattern
+    if not from_user_matched:
+        file_knob.setValue(pattern)
+
+    if is_movie:
+        nuke_first = int(read_node.knob("first").value())
+        nuke_last = int(read_node.knob("last").value())
+        if from_user_matched and nuke_first == 1 and nuke_last > 1:
+            movie_last = nuke_last
+        else:
+            probed = probe_movie_frame_count(pattern)
+            if probed > 0:
+                movie_last = probed
+            elif int(end_frame) > int(start_frame):
+                movie_last = max(1, int(end_frame) - int(start_frame) + 1)
+            else:
+                movie_last = 1
+
+        read_node.knob("first").setValue(1)
+        read_node.knob("last").setValue(movie_last)
+        read_node.knob("origfirst").setValue(1)
+        read_node.knob("origlast").setValue(movie_last)
+        if read_node.knob("origset"):
+            read_node.knob("origset").setValue(True)
+
+        if preserve_movie_timing and prev_frame:
+            if read_node.knob("frame_mode"):
+                read_node.knob("frame_mode").setValue(prev_mode)
+            if read_node.knob("frame"):
+                read_node.knob("frame").setValue(prev_frame)
+        else:
+            if timeline_start_frame is not None:
+                target_start = int(timeline_start_frame)
+            else:
+                try:
+                    import nuke  # type: ignore
+
+                    target_start = int(nuke.root().firstFrame())
+                except Exception:
+                    target_start = DEFAULT_START_FRAME
+
+            if target_start != 1:
+                if read_node.knob("frame_mode"):
+                    read_node.knob("frame_mode").setValue("start at")
+                if read_node.knob("frame"):
+                    read_node.knob("frame").setValue(str(target_start))
+            else:
+                if read_node.knob("frame_mode"):
+                    read_node.knob("frame_mode").setValue("expression")
+                if read_node.knob("frame"):
+                    read_node.knob("frame").setValue("")
+    else:
+        read_node.knob("first").setValue(1)
+        read_node.knob("last").setValue(1)
+        read_node.knob("origfirst").setValue(1)
+        read_node.knob("origlast").setValue(1)
+        if read_node.knob("origset"):
+            read_node.knob("origset").setValue(True)
+        if read_node.knob("frame_mode"):
+            read_node.knob("frame_mode").setValue("expression")
+        if read_node.knob("frame"):
+            read_node.knob("frame").setValue("")
+
+
+def _apply_media_item_to_read(
+    read_node,
+    item: MediaItem,
+    timeline_start_frame: Optional[int] = None,
+    preserve_movie_timing: bool = False,
+) -> None:
+    """Configure a Read node's file, frame range, label, and Pipeline knobs from a MediaItem."""
+    pattern = (item.nuke_pattern or item.first_file_path or "").replace("\\", "/")
+    configure_read_node(
+        read_node,
+        file_path=pattern,
+        is_sequence=bool(item.is_sequence),
+        start_frame=int(item.start_frame),
+        end_frame=int(item.end_frame),
+        timeline_start_frame=timeline_start_frame,
+        preserve_movie_timing=preserve_movie_timing,
+    )
 
     read_node.knob("label").setValue(
         f"{item.shot_id} | {item.identifier} ({item.version})\n[value first]-[value last]"
@@ -194,12 +322,17 @@ def _apply_media_item_to_read(read_node, item: MediaItem) -> None:
     )
 
 
-def create_read_from_media_item(item: MediaItem, xpos: Optional[int] = None, ypos: Optional[int] = None):
+def create_read_from_media_item(
+    item: MediaItem,
+    xpos: Optional[int] = None,
+    ypos: Optional[int] = None,
+    timeline_start_frame: Optional[int] = None,
+):
     """Create a Nuke Read node for a MediaItem."""
     import nuke  # type: ignore
 
     read_node = nuke.createNode("Read", inpanel=False)
-    _apply_media_item_to_read(read_node, item)
+    _apply_media_item_to_read(read_node, item, timeline_start_frame=timeline_start_frame)
     if xpos is not None:
         read_node.setXpos(int(xpos))
     if ypos is not None:
@@ -207,11 +340,22 @@ def create_read_from_media_item(item: MediaItem, xpos: Optional[int] = None, ypo
     return read_node
 
 
-def replace_read_with_media_item(read_node, item: MediaItem) -> bool:
+def replace_read_with_media_item(
+    read_node,
+    item: MediaItem,
+    timeline_start_frame: Optional[int] = None,
+) -> bool:
     """Update an existing Read node in-place to point to `item`."""
     if read_node is None or read_node.Class() != "Read":
         return False
-    _apply_media_item_to_read(read_node, item)
+    prev_file = str(read_node.knob("file").value() or "") if read_node.knob("file") else ""
+    was_movie = is_movie_file(prev_file)
+    _apply_media_item_to_read(
+        read_node,
+        item,
+        timeline_start_frame=timeline_start_frame,
+        preserve_movie_timing=was_movie,
+    )
     return True
 
 
@@ -268,7 +412,12 @@ def update_selected_reads_to_latest() -> int:
             if latest.version.lower() == cur_ver.lower() and latest.nuke_pattern == file_val:
                 continue
 
-            _apply_media_item_to_read(node, latest)
+            _apply_media_item_to_read(
+                node,
+                latest,
+                timeline_start_frame=_resolve_shot_start_frame(project, shot_id),
+                preserve_movie_timing=is_movie_file(file_val),
+            )
             updated_lines.append(f"{node.name()}: {cur_ver or '?'} → {latest.version}")
     finally:
         undo.end()
@@ -731,7 +880,8 @@ class MediaLoaderDialog(QtWidgets.QDialog):
             base_x: Optional[int] = None
             base_y: Optional[int] = None
             for idx, item in enumerate(items):
-                node = create_read_from_media_item(item)
+                start_f = _resolve_shot_start_frame(self._project, item.shot_id)
+                node = create_read_from_media_item(item, timeline_start_frame=start_f)
                 if idx == 0:
                     base_x = int(node.xpos())
                     base_y = int(node.ypos())
@@ -759,11 +909,12 @@ class MediaLoaderDialog(QtWidgets.QDialog):
             )
             return
 
+        start_f = _resolve_shot_start_frame(self._project, items[0].shot_id)
         undo = nuke.Undo()
         undo.begin("Replace Read with Pipeline Media")
         try:
             for rnode in selected_reads:
-                replace_read_with_media_item(rnode, items[0])
+                replace_read_with_media_item(rnode, items[0], timeline_start_frame=start_f)
         finally:
             undo.end()
 

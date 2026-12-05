@@ -88,14 +88,6 @@ class _BatchQTExportWorker(QThread):
             else:
                 clip_out_dir = self.out_dir
 
-            try:
-                os.makedirs(clip_out_dir, exist_ok=True)
-            except OSError as e:
-                stem = (clip.get("output_name") or "").strip() or shot_id_folder
-                errors.append(f"{stem}: {e}")
-                self.clip_finished.emit(idx, False, str(e), clip_out_dir)
-                continue
-
             stem = (clip.get("output_name") or "").strip() or f"{shot_id_folder}_{clip.get('version', 'v0001')}"
             stem = os.path.splitext(stem)[0]
             out_path = os.path.join(clip_out_dir, f"{stem}{self.ext}")
@@ -505,7 +497,11 @@ class BatchQTExportDialog(QDialog):
             self.summary_lbl.setText(f"Mode: H.264 Review + Frame 1000 VFX Slate  |  {count} clip(s) queued")
 
     def _on_browse_out_dir(self):
-        chosen = QFileDialog.getExistingDirectory(self, "Select Output Directory", self.out_dir_edit.text())
+        cur = self.out_dir_edit.text().strip()
+        start_dir = cur if os.path.isdir(cur) else (
+            self.project_root if self.project_root and os.path.isdir(self.project_root) else ""
+        )
+        chosen = QFileDialog.getExistingDirectory(self, "Select Output Directory", start_dir)
         if chosen:
             self._custom_out_dir_chosen = True
             self.out_dir_edit.setText(os.path.normpath(chosen))
@@ -522,8 +518,14 @@ class BatchQTExportDialog(QDialog):
                 if os.path.isdir(shot_d):
                     open_path_in_os(shot_d)
                     return
-        os.makedirs(d, exist_ok=True)
-        open_path_in_os(d)
+        if os.path.isdir(d):
+            open_path_in_os(d)
+        else:
+            QMessageBox.information(
+                self,
+                "Folder Not Created Yet",
+                f"Output folder does not exist yet:\n{d}\n\nIt will be created automatically when you export.",
+            )
 
     def _populate_table(self):
         self._updating_row = True
@@ -748,7 +750,6 @@ class BatchQTExportDialog(QDialog):
             QMessageBox.warning(self, "Output Folder", "Please specify an output folder.")
             return
 
-        os.makedirs(out_dir, exist_ok=True)
         self._persist_export_folder_if_inside_project(out_dir)
         self._active_out_dir = out_dir
         self._close_after_cancel = False
@@ -861,7 +862,7 @@ class BatchQTExportDialog(QDialog):
                 f"Successfully generated {success_count} QuickTime file(s) in:\n{open_target_dir}\n\nOpen output folder now?",
                 QMessageBox.Yes | QMessageBox.No,
             )
-            if reply == QMessageBox.Yes:
+            if reply == QMessageBox.Yes and open_target_dir and os.path.isdir(open_target_dir):
                 open_path_in_os(open_target_dir)
 
     def closeEvent(self, event):
