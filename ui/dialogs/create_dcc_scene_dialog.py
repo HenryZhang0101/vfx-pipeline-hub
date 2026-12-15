@@ -1,9 +1,14 @@
-"""Dialog for creating a new DCC scene (Nuke, Houdini, Blender) for a shot."""
+"""Dialog for creating a new DCC scene (Nuke, Houdini, Blender, etc.) with custom options."""
+
+import os
+import re
+from typing import Optional
 
 from qtpy.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDialog,
+    QFrame,
     QGridLayout,
     QHBoxLayout,
     QLabel,
@@ -13,167 +18,226 @@ from qtpy.QtWidgets import (
     QVBoxLayout,
 )
 
-from config import DEFAULT_SHOT_DEPARTMENTS, load_user_settings
-from core.models import Project
-from core.storage import ProjectRepository
-from core.timecode import format_shot_id
+from config import DEFAULT_SHOT_TASKS, load_user_settings
+from core.models import Project, Shot
+from core.storage import ProjectRepository, sanitize_task_name
+from dccs import DCCRegistry
+from ui.controllers import create_dcc_scene
 from ui.theme import get_active_stylesheet
 
 
 class CreateDCCSceneDialog(QDialog):
-    """Dialog for creating a new DCC scene (Nuke, Houdini, Blender) for a shot."""
+    """Task-first modal dialog for creating a new DCC scene with custom version, comment, and bootstrap options."""
 
-    def __init__(self, parent, seq: str, shot: str, dcc_plugin, project: Project, repo: ProjectRepository):
+    def __init__(
+        self,
+        parent,
+        project: Project,
+        repo: ProjectRepository,
+        shot: Shot,
+        dcc_registry: DCCRegistry,
+        initial_task: str = "",
+        initial_dcc_id: str = "",
+    ):
         super().__init__(parent)
-        self.seq = seq
-        self.shot = shot
-        self.shot_id = format_shot_id(seq, shot)
-        self.dcc_plugin = dcc_plugin
         self.project = project
         self.repo = repo
-        self.created_scene_path = ""
-        self.launch_after = True
+        self.shot = shot
+        self.shot_id = shot.shot_id
+        self.dcc_registry = dcc_registry
 
-        self.setWindowTitle(f"New {dcc_plugin.display_name} Scene — {self.shot_id}")
-        self.resize(460, 300)
+        self.created_scene_path: str = ""
+        self.created_task_name: str = ""
+        self.created_version: str = ""
+        self.selected_plugin = None
+        self.launch_after: bool = True
+
+        self.setWindowTitle(f"New Scene (Custom) — {self.shot_id}")
+        self.resize(450, 320)
         self.setStyleSheet(get_active_stylesheet())
 
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 14, 14, 14)
+        layout.setSpacing(10)
+
         grid = QGridLayout()
+        grid.setSpacing(8)
+        grid.setColumnStretch(1, 1)
 
         grid.addWidget(QLabel("Shot:"), 0, 0)
         lbl_shot = QLabel(self.shot_id)
-        lbl_shot.setStyleSheet("font-weight: bold; color: #61afef;")
+        lbl_shot.setStyleSheet("font-weight: 600;")
         grid.addWidget(lbl_shot, 0, 1)
 
-        grid.addWidget(QLabel("DCC Module:"), 1, 0)
-        grid.addWidget(QLabel(f"{dcc_plugin.display_name} ({dcc_plugin.primary_extension})"), 1, 1)
+        grid.addWidget(QLabel("DCC:"), 1, 0)
+        self.dcc_combo = QComboBox()
+        enabled_plugins = self.dcc_registry.enabled_plugins() or self.dcc_registry.all_plugins()
+        sel_dcc_idx = 0
+        for idx, plug in enumerate(enabled_plugins):
+            self.dcc_combo.addItem(f"{plug.display_name} ({plug.primary_extension})", plug.dcc_id)
+            if initial_dcc_id and plug.dcc_id == initial_dcc_id:
+                sel_dcc_idx = idx
+        if enabled_plugins:
+            self.dcc_combo.setCurrentIndex(sel_dcc_idx)
+        self.dcc_combo.currentIndexChanged.connect(self._on_dcc_changed)
+        grid.addWidget(self.dcc_combo, 1, 1)
 
-        grid.addWidget(QLabel("Department:"), 2, 0)
-        self.dept_combo = QComboBox()
-        for d in DEFAULT_SHOT_DEPARTMENTS:
-            self.dept_combo.addItem(f"{d['name']} ({d['abbr']})", d["name"])
-        idx = self.dept_combo.findData(dcc_plugin.default_department)
-        if idx < 0:
-            for i, d in enumerate(DEFAULT_SHOT_DEPARTMENTS):
-                if d["abbr"] == dcc_plugin.default_department:
-                    idx = i
-                    break
-        if idx >= 0:
-            self.dept_combo.setCurrentIndex(idx)
-        self.dept_combo.currentIndexChanged.connect(self._on_dept_changed)
-        grid.addWidget(self.dept_combo, 2, 1)
+        grid.addWidget(QLabel("Task:"), 2, 0)
+        self.task_combo = QComboBox()
+        self.task_combo.setEditable(True)
+        existing_tasks = [t["name"] for t in self.repo.scan_shot_tasks(self.project, self.shot_id)]
+        seen_low = set()
+        for tname in existing_tasks + list(DEFAULT_SHOT_TASKS):
+            if tname and tname.lower() not in seen_low:
+                seen_low.add(tname.lower())
+                self.task_combo.addItem(tname)
 
-        grid.addWidget(QLabel("Task Name:"), 3, 0)
-        self.task_edit = QLineEdit(dcc_plugin.default_task)
-        self.task_edit.textChanged.connect(self._update_version_preview)
-        grid.addWidget(self.task_edit, 3, 1)
+        default_task = (initial_task or "").strip()
+        if not default_task:
+            plug = self._current_plugin()
+            default_task = self._default_task_for_plugin(plug)
+        t_idx = self.task_combo.findText(default_task)
+        if t_idx >= 0:
+            self.task_combo.setCurrentIndex(t_idx)
+        else:
+            self.task_combo.setEditText(default_task)
+        self.task_combo.currentTextChanged.connect(self._on_task_changed)
+        grid.addWidget(self.task_combo, 2, 1)
 
-        grid.addWidget(QLabel("Version:"), 4, 0)
+        grid.addWidget(QLabel("Version:"), 3, 0)
         self.ver_edit = QLineEdit("v0001")
-        grid.addWidget(self.ver_edit, 4, 1)
+        self.ver_edit.textChanged.connect(self._update_filename_preview)
+        grid.addWidget(self.ver_edit, 3, 1)
 
-        grid.addWidget(QLabel("Comment:"), 5, 0)
+        grid.addWidget(QLabel("Comment:"), 4, 0)
         self.comment_edit = QLineEdit()
         self.comment_edit.setPlaceholderText("Initial setup / plate slapcomp...")
-        grid.addWidget(self.comment_edit, 5, 1)
+        grid.addWidget(self.comment_edit, 4, 1)
 
         layout.addLayout(grid)
 
-        self.bootstrap_chk = QCheckBox(
-            "Auto-Bootstrap Scene (Frame range, FPS, Read ingested plates & pre-wire Write node)"
-        )
-        self.bootstrap_chk.setChecked(True)
+        preview_frame = QFrame()
+        preview_frame.setObjectName("card_frame")
+        p_lay = QHBoxLayout(preview_frame)
+        p_lay.setContentsMargins(8, 6, 8, 6)
+        self.preview_lbl = QLabel("")
+        self.preview_lbl.setStyleSheet("color: #9B9A97; font-size: 11px;")
+        p_lay.addWidget(self.preview_lbl)
+        layout.addWidget(preview_frame)
+
+        user_cfg = load_user_settings()
+        self.bootstrap_chk = QCheckBox("Auto-Bootstrap Scene (Frame range, FPS, plates & Write node)")
+        self.bootstrap_chk.setChecked(bool(user_cfg.get("dcc_default_bootstrap", True)))
         layout.addWidget(self.bootstrap_chk)
 
-        self.launch_chk = QCheckBox(f"Launch {dcc_plugin.display_name} immediately after creating scene")
-        self.launch_chk.setChecked(True)
+        self.launch_chk = QCheckBox("Launch immediately after creating scene")
+        self.launch_chk.setChecked(bool(user_cfg.get("dcc_default_launch", True)))
         layout.addWidget(self.launch_chk)
 
         layout.addStretch()
 
         btn_row = QHBoxLayout()
         btn_row.addStretch()
-        create_btn = QPushButton(f"Create {dcc_plugin.primary_extension} Scene")
-        create_btn.setObjectName("success_btn")
-        create_btn.clicked.connect(self._on_create)
         cancel_btn = QPushButton("Cancel")
         cancel_btn.clicked.connect(self.reject)
-        btn_row.addWidget(create_btn)
         btn_row.addWidget(cancel_btn)
+
+        self.create_btn = QPushButton("Create Scene")
+        self.create_btn.setObjectName("primary_btn")
+        self.create_btn.setDefault(True)
+        self.create_btn.clicked.connect(self._on_create)
+        btn_row.addWidget(self.create_btn)
         layout.addLayout(btn_row)
 
         self._update_version_preview()
+        self._update_create_button()
+        self.comment_edit.setFocus()
 
-    def _on_dept_changed(self):
-        dept_name = self.dept_combo.currentData() or "Compositing"
-        for d in DEFAULT_SHOT_DEPARTMENTS:
-            if d["name"] == dept_name or d["abbr"] == dept_name:
-                self.task_edit.setText(d["default_task"])
-                break
+    @staticmethod
+    def _default_task_for_plugin(plugin) -> str:
+        if not plugin:
+            return "comp"
+        mapping = {
+            "nuke": "comp",
+            "houdini": "fx",
+            "blender": "lighting",
+            "resolve": "comp",
+            "comfyui": "ai",
+        }
+        return mapping.get(plugin.dcc_id, sanitize_task_name(plugin.default_task).lower() or "comp")
+
+    def _current_plugin(self):
+        dcc_id = self.dcc_combo.currentData()
+        return self.dcc_registry.get_plugin(dcc_id) if dcc_id else None
+
+    def _on_dcc_changed(self) -> None:
+        self._update_create_button()
+        self._update_filename_preview()
+
+    def _on_task_changed(self) -> None:
         self._update_version_preview()
 
-    def _update_version_preview(self):
-        dept = self.dept_combo.currentData() or "Compositing"
-        next_v = self.repo.get_next_scene_version(self.project, self.shot_id, dept)
-        self.ver_edit.setText(next_v)
+    def _update_create_button(self) -> None:
+        plug = self._current_plugin()
+        if plug:
+            self.create_btn.setEnabled(True)
+            self.create_btn.setText(f"Create {plug.display_name} Scene ({plug.primary_extension})")
+        else:
+            self.create_btn.setEnabled(False)
+            self.create_btn.setText("Create Scene")
 
-    def _on_create(self):
-        dept = self.dept_combo.currentData() or "Compositing"
-        task = self.task_edit.text().strip() or "comp"
+    def _update_version_preview(self) -> None:
+        task = sanitize_task_name(self.task_combo.currentText()) or "comp"
+        next_v = self.repo.get_next_scene_version(self.project, self.shot_id, task)
+        self.ver_edit.setText(next_v)
+        self._update_filename_preview()
+
+    def _update_filename_preview(self) -> None:
+        plug = self._current_plugin()
+        ext = plug.primary_extension if plug else ".scene"
+        task = sanitize_task_name(self.task_combo.currentText()) or self._default_task_for_plugin(plug)
         ver = self.ver_edit.text().strip() or "v0001"
+        path = self.repo.build_scene_filepath(
+            self.project,
+            self.shot_id,
+            task,
+            ver,
+            ext,
+            task_label=task.lower(),
+        )
+        folder = os.path.basename(os.path.dirname(path))
+        fname = os.path.basename(path)
+        self.preview_lbl.setText(f"scenes/{folder}/{fname}")
+        self.preview_lbl.setToolTip(path)
+
+    def _on_create(self) -> None:
+        plug = self._current_plugin()
+        if not plug:
+            QMessageBox.warning(self, "No DCC Selected", "Enable a DCC module in Settings first.")
+            return
+
+        task = sanitize_task_name(self.task_combo.currentText()) or self._default_task_for_plugin(plug)
+        ver = self.ver_edit.text().strip() or self.repo.get_next_scene_version(self.project, self.shot_id, task)
         comment = self.comment_edit.text().strip()
 
-        scene_path = self.repo.build_scene_filepath(
-            self.project, self.shot_id, dept, ver, self.dcc_plugin.primary_extension, task_label=task
-        )
-        shot_obj = self.project.get_shot(self.shot_id)
-        start_f = shot_obj.start_frame if shot_obj else 1001
-        end_f = shot_obj.end_frame if shot_obj else 1065
-        fps = self.project.effective_shot_fps(shot_obj)
-        width, height = (
-            shot_obj.resolution
-            if (shot_obj and shot_obj.resolution)
-            else self.project.resolution
-        )
-
-        all_media = self.repo.scan_all_shot_media(self.project, self.shot_id)
-        plates = [
-            m for m in all_media
-            if m.get("category") == "media" and m.get("identifier", "").lower() != "comp"
-        ]
-
-        shot_context = {
-            "project_name": self.project.name,
-            "vfx_root": self.project.vfx_root,
-            "seq": self.seq,
-            "shot": self.shot,
-            "department": dept,
-            "task": task,
-            "version": ver,
-            "start_frame": start_f,
-            "end_frame": end_f,
-            "fps": fps,
-            "width": width,
-            "height": height,
-            "plates": plates,
-        }
-
-        ok, msg = self.dcc_plugin.create_scene(
-            scene_path,
-            shot_context=shot_context,
+        ok, msg, target_path = create_dcc_scene(
+            plugin=plug,
+            project=self.project,
+            repo=self.repo,
+            shot_obj=self.shot,
+            task_name=task,
+            version=ver,
+            comment=comment,
             bootstrap=self.bootstrap_chk.isChecked(),
         )
         if not ok:
             QMessageBox.warning(self, "Scene Creation Error", msg)
             return
 
-        settings = load_user_settings()
-        self.repo.write_scene_metadata(
-            scene_path,
-            comment=comment,
-            artist=settings.get("artist_name", ""),
-        )
-        self.created_scene_path = scene_path
+        m_v = re.search(r"(\d+)", ver)
+        self.created_scene_path = target_path
+        self.created_task_name = os.path.basename(os.path.dirname(target_path)) or task
+        self.created_version = f"v{max(1, int(m_v.group(1))):04d}" if m_v else "v0001"
+        self.selected_plugin = plug
         self.launch_after = self.launch_chk.isChecked()
         self.accept()

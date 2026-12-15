@@ -13,6 +13,7 @@ from qtpy.QtWidgets import QApplication, QMessageBox, QProgressDialog, QWidget
 from config import get_ocio_config, load_user_settings, open_path_in_os, save_user_settings
 from core.io.excel import merge_shots_from_excel, save_shots_to_excel
 from core.io.google_sheets import (
+    PRESERVE_THUMBS_SCRIPT_VERSION,
     GoogleSheetSyncClient,
     build_column_schema,
     compare_timestamps,
@@ -20,8 +21,8 @@ from core.io.google_sheets import (
     smart_merge,
 )
 from core.models import Project, Shot
-from core.storage import ProjectRepository
-from core.timecode import format_shot_id
+from core.storage import ProjectRepository, sanitize_task_name
+from core.timecode import format_shot_id, split_shot_id
 from dccs import DCCRegistry
 
 
@@ -247,6 +248,102 @@ def build_shot_dcc_context(
     return ctx
 
 
+def create_dcc_scene(
+    plugin,
+    project: Project,
+    repo: ProjectRepository,
+    shot_obj: Shot,
+    task_name: str,
+    version: str = "",
+    comment: str = "",
+    bootstrap: bool = True,
+) -> Tuple[bool, str, str]:
+    """
+    Creates a new DCC scene under <vfx_root>/<SEQ>/<SHOT>/scenes/<task>/,
+    writes its .meta.json sidecar, and preserves existing shot metadata.
+    Returns (ok, message, target_filepath).
+    """
+    if not project or not repo or not shot_obj:
+        return False, "Select a project and shot first.", ""
+    if not plugin:
+        return False, "No DCC plugin selected.", ""
+
+    raw_task = sanitize_task_name(task_name) or sanitize_task_name(plugin.default_task) or "comp"
+    ok_task, task_msg, task_dir = repo.create_shot_task(project, shot_obj.shot_id, raw_task)
+    if not ok_task:
+        return False, task_msg, ""
+
+    final_task = os.path.basename(task_dir) or raw_task
+    raw_ver = (version or "").strip()
+    if not raw_ver:
+        raw_ver = repo.get_next_scene_version(project, shot_obj.shot_id, final_task)
+    m_v = re.search(r"(\d+)", raw_ver)
+    norm_ver = f"v{max(1, int(m_v.group(1))):04d}" if m_v else "v0001"
+
+    target_path = repo.build_scene_filepath(
+        project,
+        shot_obj.shot_id,
+        final_task,
+        norm_ver,
+        plugin.primary_extension,
+        task_label=final_task.lower(),
+    )
+    if os.path.exists(target_path):
+        return False, f"Scene already exists:\n{target_path}", ""
+
+    seq, shot_code = split_shot_id(shot_obj.shot_id)
+    ctx = build_shot_dcc_context(
+        project,
+        repo,
+        shot_obj,
+        seq,
+        shot_code,
+        extra={
+            "department": final_task,
+            "task": final_task,
+            "version": norm_ver,
+        },
+    )
+    ok, msg = plugin.create_scene(target_path, shot_context=ctx, bootstrap=bootstrap)
+    if not ok:
+        return False, msg, ""
+
+    settings = load_user_settings()
+    repo.write_scene_metadata(
+        target_path,
+        comment=(comment or "").strip() or f"Created {plugin.display_name} scene",
+        artist=settings.get("artist_name", ""),
+    )
+    return True, msg, target_path
+
+
+def launch_dcc_scene_path(
+    plugin,
+    project: Optional[Project],
+    repo: Optional[ProjectRepository],
+    shot_obj: Optional[Shot],
+    scene_filepath: str,
+    task_name: str = "",
+    version: str = "",
+) -> Tuple[bool, str]:
+    """Launch a scene file path in the specified DCC plugin (or OS default if plugin is None)."""
+    if not scene_filepath or not os.path.isfile(scene_filepath):
+        return False, f"Scene file does not exist:\n{scene_filepath}"
+    if not plugin:
+        open_path_in_os(scene_filepath)
+        return True, f"Opened {os.path.basename(scene_filepath)}"
+    seq, shot_code = split_shot_id(shot_obj.shot_id) if shot_obj else ("", "")
+    ctx = build_shot_dcc_context(
+        project,
+        repo,
+        shot_obj,
+        seq,
+        shot_code,
+        extra={"version": version, "department": task_name, "task": task_name},
+    )
+    return plugin.launch_scene(scene_filepath, shot_context=ctx)
+
+
 def launch_dcc_scene(
     dcc_registry: DCCRegistry,
     project: Optional[Project],
@@ -259,13 +356,14 @@ def launch_dcc_scene(
     if not plugin:
         open_path_in_os(scene_dict["filepath"])
         return True, f"Opened {scene_dict['filename']}"
+    task_name = scene_dict.get("task") or scene_dict.get("department", "")
     ctx = build_shot_dcc_context(
         project,
         repo,
         shot_obj,
         scene_dict["seq"],
         scene_dict["shot"],
-        extra={"version": scene_dict["version"], "department": scene_dict["department"]},
+        extra={"version": scene_dict["version"], "department": task_name, "task": task_name},
     )
     return plugin.launch_scene(scene_dict["filepath"], shot_context=ctx)
 
@@ -278,9 +376,16 @@ def version_up_dcc_scene(
     scene_dict: Dict[str, Any],
 ) -> Tuple[bool, str, str]:
     """Increment scene version (+v####) and write metadata sidecar. Returns (ok, msg, new_path)."""
-    dept = scene_dict["department"]
-    next_ver = repo.get_next_scene_version(project, scene_dict["shot_id"], dept)
-    new_path = repo.build_scene_filepath(project, scene_dict["shot_id"], dept, next_ver, scene_dict["ext"])
+    task_name = scene_dict.get("task") or scene_dict["department"]
+    next_ver = repo.get_next_scene_version(project, scene_dict["shot_id"], task_name)
+    new_path = repo.build_scene_filepath(
+        project,
+        scene_dict["shot_id"],
+        task_name,
+        next_ver,
+        scene_dict["ext"],
+        task_label=task_name.lower(),
+    )
     plugin = dcc_registry.get_plugin(scene_dict["dcc_id"]) or dcc_registry.get_plugin_for_extension(scene_dict["ext"])
     ctx = build_shot_dcc_context(
         project,
@@ -288,7 +393,7 @@ def version_up_dcc_scene(
         shot_obj,
         scene_dict["seq"],
         scene_dict["shot"],
-        extra={"version": next_ver, "department": dept},
+        extra={"version": next_ver, "department": task_name, "task": task_name},
     )
 
     if plugin:
@@ -485,6 +590,7 @@ def sync_google_sheet_interactive(
     project: Project,
     repo: ProjectRepository,
     on_pulled: Optional[Callable[[], None]] = None,
+    include_thumbnails: bool = False,
 ) -> Tuple[bool, str]:
     """Run two-way timestamp-aware Google Sheet sync with user prompts."""
     url = project.google_sheet_url
@@ -508,10 +614,21 @@ def sync_google_sheet_interactive(
     comp = compare_timestamps(local_ts, remote_ts)
 
     if comp == "IN_SYNC" and remote_ts:
+        if include_thumbnails:
+            prompt_msg = (
+                f"Local and Google Sheet are in sync ({local_ts}).\n\n"
+                "Force Push local shot data and thumbnails anyway?"
+            )
+        else:
+            prompt_msg = (
+                f"Local and Google Sheet are in sync ({local_ts}).\n\n"
+                "Force Push local shot data anyway?\n"
+                "(Existing thumbnails on the Google Sheet will be preserved.)"
+            )
         reply = QMessageBox.question(
             parent,
             "Already In Sync",
-            f"Local and Google Sheet are in sync ({local_ts}).\n\nForce Push local shots and thumbnails anyway?",
+            prompt_msg,
             QMessageBox.Yes | QMessageBox.No,
         )
         if reply != QMessageBox.Yes:
@@ -519,6 +636,30 @@ def sync_google_sheet_interactive(
         comp = "LOCAL_NEWER"
 
     if comp == "LOCAL_NEWER" or not remote_ts:
+        if not include_thumbnails and remote_ts and remote_script_version < PRESERVE_THUMBS_SCRIPT_VERSION:
+            warn_box = QMessageBox(parent)
+            warn_box.setIcon(QMessageBox.Warning)
+            warn_box.setWindowTitle("Apps Script Update Recommended")
+            warn_box.setText(
+                f"Your Google Sheet is using Apps Script v{remote_script_version} "
+                f"(v{PRESERVE_THUMBS_SCRIPT_VERSION} is required to preserve existing thumbnails during a Data-Only push)."
+            )
+            warn_box.setInformativeText(
+                "Pushing Data Only now will clear existing thumbnails on the sheet until you update the Apps Script "
+                "in Project Settings > Cloud Sync (Deploy > Manage deployments > Edit > New version) "
+                "or sync with Data & Thumbnails."
+            )
+            btn_with_thumbs = warn_box.addButton("Push Data & Thumbnails", QMessageBox.AcceptRole)
+            warn_box.addButton("Push Data Only Anyway", QMessageBox.DestructiveRole)
+            btn_cancel = warn_box.addButton(QMessageBox.Cancel)
+            warn_box.setDefaultButton(btn_with_thumbs)
+            warn_box.exec_()
+            clicked = warn_box.clickedButton()
+            if clicked == btn_cancel or clicked is None:
+                return True, "Cancelled"
+            if clicked == btn_with_thumbs:
+                include_thumbnails = True
+
         now_ts = format_iso_timestamp()
         shots_snapshot = list(project.all_shots())
         custom_fields_snapshot = list(project.shot_custom_fields)
@@ -527,10 +668,15 @@ def sync_google_sheet_interactive(
             project.list_artists(),
             shots_snapshot,
         )
+        initial_push_msg = (
+            f"Pushing {len(shots_snapshot)} shots & thumbnails to Google Sheet..."
+            if include_thumbnails
+            else f"Pushing {len(shots_snapshot)} shots to Google Sheet (data only)..."
+        )
         push_ok, push_msg, payload = _run_cloud_task_with_progress(
             parent,
             "Google Sheet Sync",
-            f"Pushing {len(shots_snapshot)} shots to Google Sheet...",
+            initial_push_msg,
             lambda prog: client.push_shots(
                 project_name=project.name,
                 shots=shots_snapshot,
@@ -541,6 +687,7 @@ def sync_google_sheet_interactive(
                 remote_script_version=remote_script_version,
                 on_progress=prog,
                 default_fps=project.fps,
+                include_thumbnails=include_thumbnails,
             ),
         )
         if push_ok:

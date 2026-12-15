@@ -37,7 +37,7 @@ from config import (
     get_ocio_config,
     open_path_in_os,
 )
-from core.io.google_sheets import GoogleSheetSyncClient
+from core.io.google_sheets import PRESERVE_THUMBS_SCRIPT_VERSION, GoogleSheetSyncClient
 from core.models import (
     Artist,
     Project,
@@ -923,8 +923,22 @@ class ProjectSettingsDialog(SidebarSettingsDialog):
         if ok:
             remote_proj = (meta.get("project") or "").strip()
             total_shots = meta.get("total_shots", 0)
-            detail = f"{remote_proj} ({total_shots} shots)" if remote_proj else f"Sheet ready ({total_shots} shots)"
-            self.gsheet_status_lbl.setStyleSheet("color: #4DAB9A; font-size: 11px;")
+            script_ver = int(meta.get("script_version") or 1)
+            ver_note = (
+                f"Script v{script_ver}"
+                if script_ver >= PRESERVE_THUMBS_SCRIPT_VERSION
+                else f"Script v{script_ver} — update to v{PRESERVE_THUMBS_SCRIPT_VERSION} for fast Data-Only sync"
+            )
+            detail = (
+                f"{remote_proj} ({total_shots} shots, {ver_note})"
+                if remote_proj
+                else f"Sheet ready ({total_shots} shots, {ver_note})"
+            )
+            self.gsheet_status_lbl.setStyleSheet(
+                "color: #4DAB9A; font-size: 11px;"
+                if script_ver >= PRESERVE_THUMBS_SCRIPT_VERSION
+                else "color: #FFA344; font-size: 11px;"
+            )
             self.gsheet_status_lbl.setText(f"Connected — {detail}")
             self.gsheet_status_lbl.setToolTip(msg)
         else:

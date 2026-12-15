@@ -19,6 +19,7 @@ PUSH_TIMEOUT = 180
 THUMB_BATCH_TIMEOUT = 90
 THUMB_BATCH_SIZE = 8
 THUMB_MAX_WIDTH = 240
+PRESERVE_THUMBS_SCRIPT_VERSION = 5
 
 
 def format_iso_timestamp(dt: Optional[datetime] = None) -> str:
@@ -328,6 +329,7 @@ class GoogleSheetSyncClient:
         on_progress: Optional[Callable[[str], None]] = None,
         timeout: int = PUSH_TIMEOUT,
         default_fps: float = 0.0,
+        include_thumbnails: bool = True,
     ) -> Tuple[bool, str, Dict[str, Any]]:
         if not self.is_configured():
             return False, "Google Sheet Webhook URL is not configured.", {}
@@ -350,7 +352,10 @@ class GoogleSheetSyncClient:
 
         summary = get_status_counts(shots)
         if on_progress:
-            on_progress(f"Preparing {len(shots)} shots & thumbnails...")
+            if include_thumbnails:
+                on_progress(f"Preparing {len(shots)} shots & thumbnails...")
+            else:
+                on_progress(f"Preparing {len(shots)} shots...")
 
         shot_dicts: List[Dict[str, Any]] = []
         thumb_items: List[Dict[str, Any]] = []
@@ -363,26 +368,28 @@ class GoogleSheetSyncClient:
             for col_name in extra_cols:
                 d[col_name] = s.custom_fields.get(col_name, "")
 
-            t_file = s.thumb if (s.thumb and os.path.isfile(s.thumb)) else ""
-            if not t_file and thumb_dir and s.shot_id:
-                candidate = os.path.join(thumb_dir, f"{s.shot_id}.png")
-                if os.path.isfile(candidate):
-                    t_file = candidate
+            if include_thumbnails:
+                t_file = s.thumb if (s.thumb and os.path.isfile(s.thumb)) else ""
+                if not t_file and thumb_dir and s.shot_id:
+                    candidate = os.path.join(thumb_dir, f"{s.shot_id}.png")
+                    if os.path.isfile(candidate):
+                        t_file = candidate
 
-            if t_file and os.path.isfile(t_file):
-                try:
-                    b64_data, thumb_hash = _encode_thumbnail_for_sheet(t_file)
-                    thumb_items.append({
-                        "shot_id": s.shot_id,
-                        "thumb_b64": b64_data,
-                        "thumb_hash": thumb_hash,
-                    })
-                except Exception as e:
-                    print(f"Warning: could not encode thumbnail for {s.shot_id}: {e}")
+                if t_file and os.path.isfile(t_file):
+                    try:
+                        b64_data, thumb_hash = _encode_thumbnail_for_sheet(t_file)
+                        thumb_items.append({
+                            "shot_id": s.shot_id,
+                            "thumb_b64": b64_data,
+                            "thumb_hash": thumb_hash,
+                        })
+                    except Exception as e:
+                        print(f"Warning: could not encode thumbnail for {s.shot_id}: {e}")
 
             shot_dicts.append(d)
 
-        use_batched_thumbs = bool(remote_script_version >= 2 and thumb_items)
+        use_batched_thumbs = bool(include_thumbnails and remote_script_version >= 2 and thumb_items)
+        preserve_thumbnails = not include_thumbnails
 
         if not use_batched_thumbs and thumb_items:
             thumb_by_id = {item["shot_id"]: item for item in thumb_items}
@@ -402,10 +409,13 @@ class GoogleSheetSyncClient:
             "shots": shot_dicts,
             "has_thumbnails": bool(thumb_items),
             "defer_thumbnails": use_batched_thumbs,
+            "preserve_thumbnails": preserve_thumbnails,
         }
 
         if on_progress:
-            if use_batched_thumbs:
+            if not include_thumbnails:
+                on_progress(f"Pushing {len(shots)} shot rows to Google Sheet (data only)...")
+            elif use_batched_thumbs:
                 on_progress(f"Pushing {len(shots)} shot rows to Google Sheet...")
             else:
                 on_progress(f"Pushing {len(shots)} shots to Google Sheet (this may take a moment)...")
@@ -461,6 +471,17 @@ class GoogleSheetSyncClient:
             if drive_error:
                 summary_parts.append("Thumbnail sync stopped early due to a Drive error.")
             return True, " ".join(summary_parts), payload
+
+        if not include_thumbnails:
+            preserved = int(payload.get("thumbnails_preserved") or 0)
+            if preserved > 0:
+                noun = "thumbnail" if preserved == 1 else "thumbnails"
+                return (
+                    True,
+                    f"Pushed {len(shots)} shots to Google Sheet (data only; {preserved} {noun} preserved).",
+                    payload,
+                )
+            return True, f"Pushed {len(shots)} shots to Google Sheet (data only).", payload
 
         return True, f"Pushed {len(shots)} shots to Google Sheet successfully.", payload
 

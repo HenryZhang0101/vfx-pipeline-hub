@@ -1,12 +1,13 @@
 import shlex
 from typing import Dict, List, Optional
 
-from config import load_user_settings, save_user_settings
+from config import DEFAULT_ENABLED_DCCS, load_user_settings, save_user_settings
 from dccs.base_dcc import BaseDCCPlugin
 from dccs.nuke_plugin import NukeDCCPlugin
 from dccs.houdini_plugin import HoudiniDCCPlugin
 from dccs.blender_plugin import BlenderDCCPlugin
 from dccs.resolve_plugin import ResolveFusionDCCPlugin
+from dccs.comfyui_plugin import ComfyUIDCCPlugin
 
 
 # Master catalog of available DCC plugin classes.
@@ -16,6 +17,7 @@ AVAILABLE_DCC_CLASSES = [
     HoudiniDCCPlugin,
     BlenderDCCPlugin,
     ResolveFusionDCCPlugin,
+    ComfyUIDCCPlugin,
 ]
 
 
@@ -32,7 +34,7 @@ class DCCRegistry:
 
     def reload_from_settings(self) -> None:
         settings = load_user_settings()
-        self._enabled_ids = list(settings.get("enabled_dccs", ["nuke", "houdini", "blender"]))
+        self._enabled_ids = list(settings.get("enabled_dccs", list(DEFAULT_ENABLED_DCCS)))
         custom_paths = settings.get("dcc_paths", {})
         custom_envs = settings.get("dcc_env", {})
         custom_args = settings.get("dcc_args", {})

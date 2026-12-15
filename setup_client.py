@@ -6,6 +6,7 @@ Supports:
   --check-only     Run environment diagnostics without modifying anything
   --yes            Non-interactive mode (accept defaults)
   --skip-resolve   Skip DaVinci Resolve Utility script installation
+  --skip-comfyui   Skip optional ComfyUI Portable extra_model_paths.yaml setup
   --skip-shortcuts Skip Desktop shortcut creation
 """
 
@@ -137,6 +138,18 @@ def run_diagnostics() -> Tuple[bool, List[str]]:
     except Exception as e:
         print(f"  [WARN] DJV check failed: {e}")
 
+    try:
+        from dccs.comfyui_plugin import ComfyUIDCCPlugin
+
+        comfy = ComfyUIDCCPlugin()
+        comfy_exe = comfy.get_executable()
+        if comfy_exe and os.path.isfile(comfy_exe):
+            print(f"  [OK]   ComfyUI  -> {comfy_exe}")
+        else:
+            print("  [INFO] ComfyUI Portable not detected (configure in DCC Settings if installed)")
+    except Exception as e:
+        print(f"  [WARN] ComfyUI check failed: {e}")
+
     print()
     return (len(issues) == 0), issues
 
@@ -165,46 +178,127 @@ def setup_macos_runtime() -> None:
         print("  [OK] .venv_mac ready")
 
 
-def install_resolve_utility() -> bool:
-    """Install VFX_Pipeline_Hub.py into DaVinci Resolve's Fusion/Scripts/Utility folder."""
-    template_path = os.path.join(PIPELINE_ROOT, "integrations", "resolve", "VFX_Pipeline_Hub.py")
-    if not os.path.isfile(template_path):
-        print(f"  [ERROR] Template missing: {template_path}")
-        return False
+def _install_resolve_scripts_into_root(scripts_root: str, rendered_scripts: List[Tuple[str, str, str]]) -> List[str]:
+    """
+    Write rendered Resolve script templates into `<scripts_root>/<subdir>/<filename>`.
+    `rendered_scripts` is a list of `(subdir, filename, content)`.
+    Returns list of installed file paths.
+    """
+    installed: List[str] = []
+    for subdir, fname, content in rendered_scripts:
+        target_dir = os.path.join(scripts_root, subdir)
+        os.makedirs(target_dir, exist_ok=True)
+        dest = os.path.join(target_dir, fname)
+        with open(dest, "w", encoding="utf-8") as f:
+            f.write(content)
+        installed.append(dest)
+    return installed
 
-    with open(template_path, "r", encoding="utf-8") as f:
-        rendered = f.read().replace("__PIPELINE_ROOT__", os.path.normpath(PIPELINE_ROOT))
+
+def install_resolve_utility() -> bool:
+    """
+    Install VFX Pipeline Hub & Fusion Exporter scripts into DaVinci Resolve's
+    Fusion/Scripts/Utility and Fusion/Scripts/Comp folders.
+    """
+    resolve_templates = [
+        ("Utility", "VFX_Pipeline_Hub.py", os.path.join(PIPELINE_ROOT, "integrations", "resolve", "VFX_Pipeline_Hub.py")),
+        ("Comp", "VFX_Fusion_Exporter.py", os.path.join(PIPELINE_ROOT, "integrations", "resolve", "VFX_Fusion_Exporter.py")),
+        ("Utility", "VFX_Fusion_Exporter.py", os.path.join(PIPELINE_ROOT, "integrations", "resolve", "VFX_Fusion_Exporter.py")),
+    ]
+
+    rendered_scripts: List[Tuple[str, str, str]] = []
+    norm_root = os.path.normpath(PIPELINE_ROOT)
+    for subdir, fname, template_path in resolve_templates:
+        if not os.path.isfile(template_path):
+            print(f"  [ERROR] Template missing: {template_path}")
+            return False
+        with open(template_path, "r", encoding="utf-8") as f:
+            rendered = f.read().replace("__PIPELINE_ROOT__", norm_root)
+        rendered_scripts.append((subdir, fname, rendered))
 
     candidates = _resolve_utility_candidates()
-    for target_dir in candidates:
-        parent = os.path.dirname(target_dir)
+    for utility_dir in candidates:
+        scripts_root = os.path.dirname(utility_dir)
         # Prefer an existing Resolve install folder; fall back to creating user-level folder
-        if not os.path.isdir(target_dir) and not os.path.isdir(parent):
+        if not os.path.isdir(utility_dir) and not os.path.isdir(scripts_root):
             continue
         try:
-            os.makedirs(target_dir, exist_ok=True)
-            dest = os.path.join(target_dir, "VFX_Pipeline_Hub.py")
-            with open(dest, "w", encoding="utf-8") as f:
-                f.write(rendered)
-            print(f"  [OK] Installed Resolve Utility script -> {dest}")
+            installed = _install_resolve_scripts_into_root(scripts_root, rendered_scripts)
+            for dest in installed:
+                print(f"  [OK] Installed Resolve script -> {dest}")
             print("       In DaVinci Resolve: Workspace -> Scripts -> Utility -> VFX_Pipeline_Hub")
+            print("       In Fusion Page    : Workspace -> Scripts -> Comp    -> VFX_Fusion_Exporter")
             return True
         except PermissionError:
-            print(f"  [SKIP] No write permission for {target_dir} — trying user-level folder...")
+            print(f"  [SKIP] No write permission for {scripts_root} — trying user-level folder...")
         except OSError as e:
-            print(f"  [SKIP] Could not write to {target_dir}: {e}")
+            print(f"  [SKIP] Could not write to {scripts_root}: {e}")
 
     # Last resort: create the user-level folder even if Resolve hasn't been launched yet
-    fallback_dir = candidates[-1]
+    fallback_scripts_root = os.path.dirname(candidates[-1])
     try:
-        os.makedirs(fallback_dir, exist_ok=True)
-        dest = os.path.join(fallback_dir, "VFX_Pipeline_Hub.py")
-        with open(dest, "w", encoding="utf-8") as f:
-            f.write(rendered)
-        print(f"  [OK] Installed Resolve Utility script (user-level) -> {dest}")
+        installed = _install_resolve_scripts_into_root(fallback_scripts_root, rendered_scripts)
+        for dest in installed:
+            print(f"  [OK] Installed Resolve script (user-level) -> {dest}")
         return True
     except Exception as e:
-        print(f"  [ERROR] Failed to install Resolve Utility script: {e}")
+        print(f"  [ERROR] Failed to install Resolve scripts: {e}")
+        return False
+
+
+def install_comfyui_extra_paths() -> bool:
+    """
+    Optionally register `dccs/comfyui/custom_nodes` inside ComfyUI Portable's
+    `ComfyUI/extra_model_paths.yaml` so standalone `run_nvidia_gpu.bat` launches
+    also load VFX Pipeline Hub custom nodes (DCC Launcher already injects them automatically).
+    """
+    from dccs.comfyui_plugin import ComfyUIDCCPlugin, resolve_comfyui_portable_paths
+
+    plugin = ComfyUIDCCPlugin()
+    exe = plugin.get_executable()
+    if not exe:
+        print("  [INFO] ComfyUI Portable not detected — skipping extra_model_paths.yaml setup.")
+        return False
+
+    _, main_py, _ = resolve_comfyui_portable_paths(exe)
+    if not main_py or not os.path.isfile(main_py):
+        print(f"  [WARN] Could not locate ComfyUI/main.py for {exe}")
+        return False
+
+    comfy_dir = os.path.dirname(main_py)
+    yaml_path = os.path.join(comfy_dir, "extra_model_paths.yaml")
+    custom_nodes_dir = os.path.normpath(
+        os.path.join(PIPELINE_ROOT, "dccs", "comfyui", "custom_nodes")
+    ).replace("\\", "/")
+
+    block = (
+        "\n# Added by VFX Pipeline Workstation Hub\n"
+        "vfx_pipeline_hub:\n"
+        f'  custom_nodes: "{custom_nodes_dir}"\n'
+    )
+    try:
+        existing = ""
+        if os.path.isfile(yaml_path):
+            with open(yaml_path, "r", encoding="utf-8") as f:
+                existing = f.read()
+        if "vfx_pipeline_hub:" in existing:
+            import re
+
+            updated = re.sub(
+                r"(?m)^vfx_pipeline_hub:\s*\r?\n\s*custom_nodes:.*$",
+                f'vfx_pipeline_hub:\n  custom_nodes: "{custom_nodes_dir}"',
+                existing,
+            )
+            with open(yaml_path, "w", encoding="utf-8") as f:
+                f.write(updated)
+            print(f"  [OK] Updated vfx_pipeline_hub entry in {yaml_path}")
+        else:
+            with open(yaml_path, "a", encoding="utf-8") as f:
+                f.write(block)
+            print(f"  [OK] Added vfx_pipeline_hub entry to {yaml_path}")
+        return True
+    except Exception as e:
+        print(f"  [ERROR] Failed updating {yaml_path}: {e}")
         return False
 
 
@@ -270,6 +364,7 @@ def main() -> int:
     parser.add_argument("--check-only", action="store_true", help="Only run environment diagnostics")
     parser.add_argument("--yes", "-y", action="store_true", help="Accept all prompts automatically")
     parser.add_argument("--skip-resolve", action="store_true", help="Skip DaVinci Resolve utility setup")
+    parser.add_argument("--skip-comfyui", action="store_true", help="Skip optional ComfyUI Portable extra_model_paths.yaml setup")
     parser.add_argument("--skip-shortcuts", action="store_true", help="Skip Desktop shortcut creation")
     args = parser.parse_args()
 
@@ -288,8 +383,14 @@ def main() -> int:
 
     if not args.skip_resolve:
         print("[DaVinci Resolve Integration]")
-        if _prompt_yes_no("Install VFX Pipeline Hub into DaVinci Resolve Scripts/Utility?", True, args.yes):
+        if _prompt_yes_no("Install VFX Pipeline Hub & Fusion Exporter into DaVinci Resolve Scripts?", True, args.yes):
             install_resolve_utility()
+        print()
+
+    if not args.skip_comfyui:
+        print("[ComfyUI Portable Integration (Optional for manual run_nvidia_gpu.bat)]")
+        if _prompt_yes_no("Register VFX Pipeline custom nodes in ComfyUI extra_model_paths.yaml?", False, args.yes):
+            install_comfyui_extra_paths()
         print()
 
     if not args.skip_shortcuts:

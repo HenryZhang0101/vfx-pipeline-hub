@@ -29,6 +29,7 @@ from qtpy.QtWidgets import (
     QSplitter,
     QTableWidget,
     QTableWidgetItem,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -86,6 +87,7 @@ from ui.dialogs import (
     RemoveShotsDialog,
     ShotPropertiesDialog,
 )
+from ui.dialogs.fusion_exporter_dialog import FusionExporterDialog
 from ui.dialogs.resolve_dialogs import (
     AssignShotDialog,
     BatchAssignTimelineDialog,
@@ -172,9 +174,13 @@ class ResolveHubWindow(QMainWindow):
         act_save.triggered.connect(lambda: self.save_session(show_status=True))
         m_proj.addAction(act_save)
 
-        act_sync = QAction("Sync Google Sheet", self)
-        act_sync.triggered.connect(self._on_sync_google_sheet)
-        m_proj.addAction(act_sync)
+        act_sync_data = QAction("Sync Google Sheet (Data Only)", self)
+        act_sync_data.triggered.connect(lambda: self._on_sync_google_sheet(include_thumbnails=False))
+        m_proj.addAction(act_sync_data)
+
+        act_sync_full = QAction("Sync Google Sheet (Data & Thumbnails)", self)
+        act_sync_full.triggered.connect(lambda: self._on_sync_google_sheet(include_thumbnails=True))
+        m_proj.addAction(act_sync_full)
 
         act_ref = QAction("Refresh", self)
         act_ref.setShortcut("F5")
@@ -241,6 +247,10 @@ class ResolveHubWindow(QMainWindow):
         act_exp_comp = QAction("Render VFX Comp...", self)
         act_exp_comp.triggered.connect(self._on_render_comp_clicked)
         m_res.addAction(act_exp_comp)
+
+        act_fusion_saver = QAction("Fusion Saver Export...", self)
+        act_fusion_saver.triggered.connect(self._on_open_fusion_exporter)
+        m_res.addAction(act_fusion_saver)
 
         act_load_comps = QAction("Load Assets to Timeline...", self)
         act_load_comps.triggered.connect(
@@ -314,9 +324,21 @@ class ResolveHubWindow(QMainWindow):
         self.sync_status_lbl.setStyleSheet("color: #9B9A97; font-size: 11px;")
         h_layout.addWidget(self.sync_status_lbl)
 
-        self.sync_btn = QPushButton("Sync Sheet")
-        self.sync_btn.setObjectName("primary_btn")
-        self.sync_btn.clicked.connect(self._on_sync_google_sheet)
+        self.sync_btn = QToolButton()
+        self.sync_btn.setObjectName("primary_split_btn")
+        self.sync_btn.setText("Sync Sheet")
+        self.sync_btn.setToolTip(
+            "Sync shot data with Google Sheet (fast — preserves existing sheet thumbnails).\n"
+            "Click the dropdown arrow for Data & Thumbnails."
+        )
+        self.sync_btn.setPopupMode(QToolButton.MenuButtonPopup)
+        self.sync_btn.clicked.connect(lambda: self._on_sync_google_sheet(include_thumbnails=False))
+        sync_menu = QMenu(self.sync_btn)
+        act_sync_btn_data = sync_menu.addAction("Update Data Only (Fast)")
+        act_sync_btn_data.triggered.connect(lambda: self._on_sync_google_sheet(include_thumbnails=False))
+        act_sync_btn_full = sync_menu.addAction("Update Data & Thumbnails")
+        act_sync_btn_full.triggered.connect(lambda: self._on_sync_google_sheet(include_thumbnails=True))
+        self.sync_btn.setMenu(sync_menu)
         h_layout.addWidget(self.sync_btn)
 
         root_layout.addWidget(header)
@@ -1241,6 +1263,22 @@ class ResolveHubWindow(QMainWindow):
         dlg = ResolveExportDialog(self, self, target_shots, scope_label, default_mode=default_mode)
         dlg.exec_()
 
+    def _on_open_fusion_exporter(self):
+        root_dir = self.project.vfx_root if self.project else ""
+        sel = self._get_selected_shots()
+        sid = sel[0].shot_id if sel else ""
+        dlg = FusionExporterDialog(
+            parent=self,
+            initial_project_root=root_dir,
+            initial_shot_id=sid,
+            resolve=self.resolve,
+            fu=self.fu,
+            stay_on_top=False,
+        )
+        dlg.exec_()
+        if self.project:
+            self.refresh_table(scan_vfx=True)
+
     def open_load_comps_dialog(self, target_shots: Optional[List[Shot]] = None, scope_label: str = "All Shots"):
         if not self.project:
             QMessageBox.warning(self, "No Project", "Please open or initialize a VFX project first.")
@@ -1450,15 +1488,18 @@ class ResolveHubWindow(QMainWindow):
             self.sync_status_lbl.setText("Cloud: Ready")
             self.sync_status_lbl.setStyleSheet("color: #529CCA; font-size: 11px;")
 
-    def _on_sync_google_sheet(self):
+    def _on_sync_google_sheet(self, include_thumbnails: bool = False):
         if not self.project:
             QMessageBox.warning(self, "Sync Error", "No active project.")
             return
+        mode_label = "data & thumbnails" if include_thumbnails else "data only"
+        self.statusBar().showMessage(f"Syncing Google Sheet ({mode_label})...")
         ok, msg = sync_google_sheet_interactive(
             self,
             self.project,
             self.repo,
             on_pulled=lambda: self.refresh_table(scan_vfx=False),
+            include_thumbnails=include_thumbnails,
         )
         if not ok and msg == "NO_URL":
             reply = QMessageBox.question(
@@ -1475,7 +1516,10 @@ class ResolveHubWindow(QMainWindow):
             return
         self._update_sync_status_label()
         if ok:
-            self.statusBar().showMessage("Google Sheet sync complete.")
+            if msg == "Cancelled":
+                self.statusBar().showMessage("Google Sheet sync cancelled.")
+            else:
+                self.statusBar().showMessage("Google Sheet sync complete.")
 
     def _on_open_project_folder(self):
         if self.project and os.path.isdir(self.project.vfx_root):

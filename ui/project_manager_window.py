@@ -14,9 +14,11 @@ from qtpy.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPushButton,
     QSplitter,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -149,9 +151,13 @@ class ProjectManagerWindow(QMainWindow):
         act_save.triggered.connect(lambda: self.save_shots_session(show_toast=True))
         m_proj.addAction(act_save)
 
-        act_sync = QAction("Sync Google Sheet", self)
-        act_sync.triggered.connect(self._on_sync_google_sheet)
-        m_proj.addAction(act_sync)
+        act_sync_data = QAction("Sync Google Sheet (Data Only)", self)
+        act_sync_data.triggered.connect(lambda: self._on_sync_google_sheet(include_thumbnails=False))
+        m_proj.addAction(act_sync_data)
+
+        act_sync_full = QAction("Sync Google Sheet (Data & Thumbnails)", self)
+        act_sync_full.triggered.connect(lambda: self._on_sync_google_sheet(include_thumbnails=True))
+        m_proj.addAction(act_sync_full)
 
         act_ref = QAction("Refresh", self)
         act_ref.setShortcut("F5")
@@ -247,9 +253,21 @@ class ProjectManagerWindow(QMainWindow):
         self.sync_status_lbl.setStyleSheet("color: #9B9A97; font-size: 11px;")
         h_layout.addWidget(self.sync_status_lbl)
 
-        self.sync_btn = QPushButton("Sync Sheet")
-        self.sync_btn.setObjectName("primary_btn")
-        self.sync_btn.clicked.connect(self._on_sync_google_sheet)
+        self.sync_btn = QToolButton()
+        self.sync_btn.setObjectName("primary_split_btn")
+        self.sync_btn.setText("Sync Sheet")
+        self.sync_btn.setToolTip(
+            "Sync shot data with Google Sheet (fast — preserves existing sheet thumbnails).\n"
+            "Click the dropdown arrow for Data & Thumbnails."
+        )
+        self.sync_btn.setPopupMode(QToolButton.MenuButtonPopup)
+        self.sync_btn.clicked.connect(lambda: self._on_sync_google_sheet(include_thumbnails=False))
+        sync_menu = QMenu(self.sync_btn)
+        act_sync_btn_data = sync_menu.addAction("Update Data Only (Fast)")
+        act_sync_btn_data.triggered.connect(lambda: self._on_sync_google_sheet(include_thumbnails=False))
+        act_sync_btn_full = sync_menu.addAction("Update Data & Thumbnails")
+        act_sync_btn_full.triggered.connect(lambda: self._on_sync_google_sheet(include_thumbnails=True))
+        self.sync_btn.setMenu(sync_menu)
         h_layout.addWidget(self.sync_btn)
 
         self.update_btn = QPushButton("Updates")
@@ -875,7 +893,7 @@ class ProjectManagerWindow(QMainWindow):
             self.sync_status_lbl.setText("Cloud: Ready")
             self.sync_status_lbl.setStyleSheet("color: #9B9A97; font-size: 11px;")
 
-    def _on_sync_google_sheet(self):
+    def _on_sync_google_sheet(self, include_thumbnails: bool = False):
         if not self.project:
             return
         if not self.project.google_sheet_url:
@@ -886,11 +904,21 @@ class ProjectManagerWindow(QMainWindow):
             )
             self._on_open_project_settings(initial_page="Cloud Sync")
             return
-        self.statusBar().showMessage("Syncing Google Sheet...")
-        ok, _ = sync_google_sheet_interactive(self, self.project, self.repo, on_pulled=self.refresh_all)
+        mode_label = "data & thumbnails" if include_thumbnails else "data only"
+        self.statusBar().showMessage(f"Syncing Google Sheet ({mode_label})...")
+        ok, msg = sync_google_sheet_interactive(
+            self,
+            self.project,
+            self.repo,
+            on_pulled=self.refresh_all,
+            include_thumbnails=include_thumbnails,
+        )
         if ok:
             self._update_sync_label()
-            self.statusBar().showMessage("Google Sheet sync complete.")
+            if msg == "Cancelled":
+                self.statusBar().showMessage("Google Sheet sync cancelled.")
+            else:
+                self.statusBar().showMessage("Google Sheet sync complete.")
 
     # =========================================================================
     # THUMBNAIL GENERATION & LIVE UPDATES

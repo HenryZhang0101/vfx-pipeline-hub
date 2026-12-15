@@ -30,7 +30,7 @@ DEFAULT_OCIO_CONFIG_NAME = "fn-nuke_studio-config-v2.2.0_aces-v1.3_ocio-v2.4.oci
 DEFAULT_OCIO_CONFIG = os.path.join(PIPELINE_OCIO_DIR, DEFAULT_OCIO_CONFIG_NAME)
 PIPELINE_ASSETS_DIR = os.path.join(PIPELINE_ROOT, "assets")
 PIPELINE_ICONS_DIR = os.path.join(PIPELINE_ASSETS_DIR, "icons")
-APP_VERSION = "1.0.2"
+APP_VERSION = "1.0.3"
 GITHUB_REPO = "HenryZhang0101/vfx-pipeline-hub"
 APP_ICON_PNG = os.path.join(PIPELINE_ICONS_DIR, "pipeline_hub.png")
 APP_ICON_ICO = os.path.join(PIPELINE_ICONS_DIR, "pipeline_hub.ico")
@@ -47,10 +47,13 @@ if not _IS_HOST_DCC and PIPELINE_LIB not in sys.path and os.path.isdir(PIPELINE_
 
 if sys.platform == "win32":
     RESOLVE_UTILITY_DIR = r"c:\ProgramData\Blackmagic Design\DaVinci Resolve\Fusion\Scripts\Utility"
+    RESOLVE_COMP_DIR = r"c:\ProgramData\Blackmagic Design\DaVinci Resolve\Fusion\Scripts\Comp"
 elif sys.platform == "darwin":
     RESOLVE_UTILITY_DIR = "/Library/Application Support/Blackmagic Design/DaVinci Resolve/Fusion/Scripts/Utility"
+    RESOLVE_COMP_DIR = "/Library/Application Support/Blackmagic Design/DaVinci Resolve/Fusion/Scripts/Comp"
 else:
     RESOLVE_UTILITY_DIR = "/opt/resolve/Fusion/Scripts/Utility"
+    RESOLVE_COMP_DIR = "/opt/resolve/Fusion/Scripts/Comp"
 
 
 def open_path_in_os(path: str) -> None:
@@ -111,6 +114,7 @@ DEFAULT_START_FRAME = 1001
 DEFAULT_HANDLES = 10
 DEFAULT_PLATE_IDENTIFIER = "plate"
 DEFAULT_COMP_IDENTIFIER = "comp"
+DEFAULT_AI_IDENTIFIER = "ai"
 DEFAULT_VERSION = "v0001"
 DEFAULT_RENDER_PRESET = "09_VFX"
 
@@ -141,9 +145,24 @@ DEFAULT_RESOLUTION_PRESETS = [
 
 MEDIA_EXTENSIONS = (".exr", ".mov", ".mp4", ".mxf", ".png", ".jpg", ".jpeg", ".tiff", ".tif", ".dpx")
 SEQUENCE_EXTENSIONS = (".exr", ".png", ".jpg", ".jpeg", ".tiff", ".tif", ".dpx")
-ASSET_3D_EXTENSIONS = (".abc", ".usd", ".usda", ".usdc", ".fbx", ".obj", ".vdb", ".bgeo", ".bgeo.sc", ".cube", ".3dl")
+ASSET_3D_EXTENSIONS = (
+    ".abc", ".usd", ".usda", ".usdc", ".usdz",
+    ".fbx", ".obj", ".glb", ".gltf", ".ply", ".stl",
+    ".vdb", ".bgeo", ".bgeo.sc", ".cube", ".3dl",
+)
 
-# --- Standard VFX Shot Departments ---
+# --- Standard VFX Shot Tasks & Legacy Departments ---
+DEFAULT_SHOT_TASKS = [
+    "comp",
+    "cleanup",
+    "roto",
+    "ai",
+    "fx",
+    "lighting",
+    "anim",
+    "layout",
+]
+
 DEFAULT_SHOT_DEPARTMENTS = [
     {"name": "Compositing", "abbr": "cmp", "default_task": "comp"},
     {"name": "FX", "abbr": "fx", "default_task": "Effects"},
@@ -155,7 +174,7 @@ DEFAULT_SHOT_DEPARTMENTS = [
 
 # --- Modular Plugin & Standalone Configuration ---
 USER_SETTINGS_PATH = os.path.join(PIPELINE_ROOT, "user_settings.json")
-DEFAULT_ENABLED_DCCS = ["nuke", "houdini", "blender"]
+DEFAULT_ENABLED_DCCS = ["nuke", "houdini", "blender", "comfyui"]
 DEFAULT_ENABLED_TOOLS = ["djv_player", "media_ingester", "slate_delivery"]
 DEFAULT_RESOLVE_MARKER_FIELDS = ["status", "assign", "notes"]
 
@@ -192,6 +211,7 @@ def load_user_settings() -> dict:
         "slate_disclaimer": DEFAULT_SLATE_DISCLAIMER,
         "accent_color": "#2383E2",
         "resolve_marker_fields": list(DEFAULT_RESOLVE_MARKER_FIELDS),
+        "fusion_exporter_prefs": {},
         "auto_save_excel": True,
         "github_repo": "",
         "check_updates_on_startup": True,

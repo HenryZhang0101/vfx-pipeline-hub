@@ -130,6 +130,47 @@ QPushButton#primary_btn:hover {{
     background-color: {accent_hover};
     border-color: {accent_hover};
 }}
+QToolButton#primary_split_btn {{
+    background-color: {accent};
+    color: #ffffff;
+    border: 1px solid {accent};
+    border-radius: 5px;
+    padding: 5px 28px 5px 12px;
+    font-weight: 600;
+}}
+QToolButton#primary_split_btn:hover,
+QToolButton#primary_split_btn:open {{
+    background-color: {accent_hover};
+    border-color: {accent_hover};
+}}
+QToolButton#primary_split_btn:pressed {{
+    background-color: {accent};
+}}
+QToolButton#primary_split_btn:disabled {{
+    background-color: {t["sidebar"]};
+    color: {t["disabled_text"]};
+    border-color: {t["border"]};
+}}
+QToolButton#primary_split_btn::menu-button {{
+    subcontrol-origin: border;
+    subcontrol-position: top right;
+    width: 22px;
+    border: none;
+    border-left: 1px solid rgba(255, 255, 255, 0.22);
+    border-top-right-radius: 4px;
+    border-bottom-right-radius: 4px;
+    background-color: transparent;
+}}
+QToolButton#primary_split_btn::menu-button:hover,
+QToolButton#primary_split_btn::menu-button:pressed,
+QToolButton#primary_split_btn::menu-button:open {{
+    background-color: rgba(255, 255, 255, 0.14);
+}}
+QToolButton#primary_split_btn::menu-arrow {{
+    image: url("{arrow_hover_url}");
+    width: 9px;
+    height: 9px;
+}}
 QPushButton#success_btn {{
     background-color: {t["success"]};
     color: #ffffff;
@@ -255,6 +296,43 @@ QTableView::item:selected, QTableWidget::item:selected {{
 QTableView::item:selected:!active, QTableWidget::item:selected:!active {{
     background-color: {sel_bg_inactive};
     color: {t["text"]};
+}}
+QTreeView, QTreeWidget, QListView, QListWidget {{
+    background-color: {t["sidebar"]};
+    color: {t["text"]};
+    border: 1px solid {t["border"]};
+    border-radius: 6px;
+    selection-background-color: transparent;
+    selection-color: #ffffff;
+    outline: 0;
+    padding: 3px;
+}}
+QTreeView::item, QTreeWidget::item, QListView::item, QListWidget::item {{
+    padding: 4px 8px;
+    border-radius: 4px;
+    border: none;
+    outline: none;
+}}
+QTreeView::item:hover, QTreeWidget::item:hover,
+QListView::item:hover, QListWidget::item:hover {{
+    background-color: {t["hover"]};
+    color: {t["text"]};
+}}
+QTreeView::item:selected, QTreeWidget::item:selected,
+QListView::item:selected, QListWidget::item:selected {{
+    background-color: {sel_bg};
+    color: #ffffff;
+}}
+QTreeView::item:selected:!active, QTreeWidget::item:selected:!active,
+QListView::item:selected:!active, QListWidget::item:selected:!active {{
+    background-color: {sel_bg_inactive};
+    color: {t["text"]};
+}}
+QTreeView::branch,
+QTreeView::branch:hover,
+QTreeView::branch:selected,
+QTreeView::branch:selected:!active {{
+    background-color: transparent;
 }}
 QTableView QComboBox, QTableWidget QComboBox {{
     background-color: transparent;

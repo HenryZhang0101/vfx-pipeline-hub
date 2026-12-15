@@ -32,6 +32,7 @@ EXT_TO_DCC = {
     ".mb": "maya",
     ".comp": "resolve",
     ".drt": "resolve",
+    ".json": "comfyui",
 }
 
 _SEQ_FRAME_RE = re.compile(r"^(.*?)([._])(\d{3,6})\.([a-zA-Z0-9]+)$")
@@ -43,6 +44,28 @@ _VALID_MEDIA_ASSET_EXTS = frozenset(MEDIA_EXTENSIONS) | frozenset(ASSET_3D_EXTEN
 _SEQUENCE_EXTS = frozenset(SEQUENCE_EXTENSIONS)
 _MEDIA_EXTS = frozenset(MEDIA_EXTENSIONS)
 _IS_WIN32 = sys.platform == "win32"
+
+
+def _is_ignored_scene_file(fname: str) -> bool:
+    """Return True for editor backups, autosaves, and pipeline .meta.json sidecars."""
+    low = fname.lower()
+    return (
+        low.endswith("~")
+        or low.endswith(".autosave")
+        or low.endswith(".bak")
+        or low.endswith(".meta.json")
+    )
+
+
+def sanitize_task_name(task_name: str) -> str:
+    """Sanitize a shot task folder name (strips unsafe path characters and dot segments)."""
+    raw = str(task_name or "").strip()
+    if not raw or raw in (".", ".."):
+        return ""
+    cleaned = re.sub(r"[^a-zA-Z0-9_-]+", "_", raw).strip("_")
+    if not cleaned or cleaned in (".", ".."):
+        return ""
+    return cleaned
 
 
 class ProjectRepository:
@@ -385,18 +408,123 @@ class ProjectRepository:
         return True, f"Removed empty shot '{norm_id}'."
 
     # =========================================================================
-    # SCENE FILES
+    # SCENE FILES & TASKS (<vfx_root>/<SEQ>/<SHOT>/scenes/<task>/)
     # =========================================================================
+
+    def scan_shot_tasks(self, project: Project, shot_id: str) -> List[Dict[str, Any]]:
+        """
+        Lists task subdirectories under <vfx_root>/<SEQ>/<SHOT>/scenes/.
+        Returns list of dicts sorted by lowercase name:
+            {"name": str, "path": str, "scene_count": int}
+        """
+        tasks: List[Dict[str, Any]] = []
+        if not project or not project.root_dir or not shot_id:
+            return tasks
+
+        scenes_root = os.path.join(self.get_shot_dir(project, shot_id), "scenes")
+        if not os.path.isdir(scenes_root):
+            return tasks
+
+        try:
+            entries = sorted(os.scandir(scenes_root), key=lambda e: e.name.lower())
+        except OSError:
+            return tasks
+
+        for entry in entries:
+            name = entry.name
+            if name.startswith(".") or name.startswith("_"):
+                continue
+            try:
+                if not entry.is_dir():
+                    continue
+            except OSError:
+                continue
+
+            count = 0
+            try:
+                with os.scandir(entry.path) as f_it:
+                    for fe in f_it:
+                        fname = fe.name
+                        if _is_ignored_scene_file(fname):
+                            continue
+                        try:
+                            if not fe.is_file():
+                                continue
+                        except OSError:
+                            continue
+                        _, ext = os.path.splitext(fname)
+                        if ext.lower() in EXT_TO_DCC:
+                            count += 1
+            except OSError:
+                pass
+
+            tasks.append({
+                "name": name,
+                "path": os.path.normpath(entry.path),
+                "scene_count": count,
+            })
+        return tasks
+
+    def create_shot_task(
+        self,
+        project: Project,
+        shot_id: str,
+        task_name: str,
+    ) -> Tuple[bool, str, str]:
+        """
+        Creates <vfx_root>/<SEQ>/<SHOT>/scenes/<task_name>/ on disk without clobbering
+        existing shot metadata (start_frame, handles, etc.).
+        Returns (ok, message, task_dir).
+        """
+        if not project or not project.root_dir:
+            return False, "Project root directory is not set.", ""
+        seq, shot_code = split_shot_id(shot_id)
+        if not seq or not shot_code:
+            return False, f"Invalid Shot ID: {shot_id}", ""
+        clean_task = sanitize_task_name(task_name)
+        if not clean_task:
+            return False, "Task name cannot be empty.", ""
+
+        norm_id = format_shot_id(seq, shot_code)
+        if project.get_shot(norm_id) is None:
+            ok, err = self.ensure_shot(
+                project,
+                norm_id,
+                start_frame=project.default_start_frame,
+                handles=project.default_handles,
+            )
+            if not ok:
+                return False, err, ""
+
+        scenes_root = os.path.join(self.get_shot_dir(project, norm_id), "scenes")
+        final_task_name = clean_task
+        if os.path.isdir(scenes_root):
+            try:
+                with os.scandir(scenes_root) as it:
+                    for entry in it:
+                        if entry.is_dir() and entry.name.lower() == clean_task.lower():
+                            final_task_name = entry.name
+                            break
+            except OSError:
+                pass
+
+        task_dir = os.path.normpath(os.path.join(scenes_root, final_task_name))
+        try:
+            os.makedirs(task_dir, exist_ok=True)
+            return True, f"Task '{final_task_name}' ready", task_dir
+        except Exception as e:
+            return False, f"Failed creating task '{final_task_name}': {e}", ""
 
     def scan_shot_scenefiles(
         self,
         project: Project,
         shot_id: str,
         department_filter: str = "",
+        task_filter: str = "",
     ) -> List[Dict[str, Any]]:
-        """Scans 04_VFX/<SEQ>/<SHOT>/scenes/<dept>/ for DCC scene files."""
+        """Scans <vfx_root>/<SEQ>/<SHOT>/scenes/<task>/ for DCC scene files."""
         scenes: List[Dict[str, Any]] = []
-        if not project.root_dir or not shot_id:
+        if not project or not project.root_dir or not shot_id:
             return scenes
 
         seq, shot = split_shot_id(shot_id)
@@ -404,14 +532,18 @@ class ProjectRepository:
         if not os.path.isdir(scenes_root):
             return scenes
 
+        effective_filter = (task_filter or department_filter or "").strip()
+
         try:
-            dept_entries = sorted(os.scandir(scenes_root), key=lambda e: e.name)
+            dept_entries = sorted(os.scandir(scenes_root), key=lambda e: e.name.lower())
         except OSError:
             return scenes
 
         for dept_entry in dept_entries:
             dept = dept_entry.name
-            if department_filter and department_filter.lower() != "all" and dept.lower() != department_filter.lower():
+            if dept.startswith(".") or dept.startswith("_"):
+                continue
+            if effective_filter and effective_filter.lower() != "all" and dept.lower() != effective_filter.lower():
                 continue
             try:
                 if not dept_entry.is_dir():
@@ -432,7 +564,7 @@ class ProjectRepository:
                         continue
                 except OSError:
                     continue
-                if fname.endswith("~") or fname.endswith(".autosave") or fname.endswith(".bak"):
+                if _is_ignored_scene_file(fname):
                     continue
                 base_no_ext, ext = os.path.splitext(fname)
                 ext_low = ext.lower()
@@ -440,7 +572,13 @@ class ProjectRepository:
                     continue
 
                 m_ver = _SCENE_VER_RE.search(base_no_ext)
-                version = m_ver.group(1).lower() if m_ver else "v0001"
+                if m_ver:
+                    version = m_ver.group(1).lower()
+                    m_digits = re.search(r"(\d+)", version)
+                    ver_num = int(m_digits.group(1)) if m_digits else 1
+                else:
+                    version = "v0001"
+                    ver_num = 1
 
                 meta = {}
                 meta_fname = f"{base_no_ext}.meta.json"
@@ -460,8 +598,10 @@ class ProjectRepository:
                     "seq": seq,
                     "shot": shot,
                     "shot_id": format_shot_id(seq, shot),
+                    "task": dept,
                     "department": dept,
                     "version": version,
+                    "version_num": ver_num,
                     "filename": fname,
                     "filepath": os.path.normpath(f_entry.path),
                     "ext": ext_low,
@@ -472,19 +612,37 @@ class ProjectRepository:
                     "mtime_str": datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M") if mtime else "",
                 })
 
-        scenes.sort(key=lambda s: (s["department"], s["version"]), reverse=True)
+        if effective_filter and effective_filter.lower() != "all":
+            scenes.sort(key=lambda s: (s["version_num"], s["mtime"], s["filename"].lower()), reverse=True)
+        else:
+            scenes.sort(key=lambda s: (s["task"].lower(), s["version_num"], s["mtime"]), reverse=True)
         return scenes
 
+    def _resolve_task_folder_name(self, project: Project, shot_id: str, task_name: str) -> str:
+        """Resolve an existing case-insensitive task folder match under scenes/, or return sanitized name."""
+        clean = sanitize_task_name(task_name) or (task_name or "").strip() or "comp"
+        scenes_root = os.path.join(self.get_shot_dir(project, shot_id), "scenes")
+        if os.path.isdir(scenes_root):
+            try:
+                with os.scandir(scenes_root) as it:
+                    for entry in it:
+                        if entry.is_dir() and entry.name.lower() == clean.lower():
+                            return entry.name
+            except OSError:
+                pass
+        return clean
+
     def get_next_scene_version(self, project: Project, shot_id: str, department: str) -> str:
-        """Returns the next v#### version for a shot's department."""
-        dept_dir = os.path.join(self.get_shot_dir(project, shot_id), "scenes", department)
+        """Returns the next v#### version for a shot's task (or legacy department) folder."""
+        folder_name = self._resolve_task_folder_name(project, shot_id, department)
+        dept_dir = os.path.join(self.get_shot_dir(project, shot_id), "scenes", folder_name)
         if not os.path.isdir(dept_dir):
             return "v0001"
         max_v = 0
         for fname in os.listdir(dept_dir):
-            if fname.endswith(".json") or fname.endswith("~") or fname.endswith(".bak"):
+            if _is_ignored_scene_file(fname):
                 continue
-            m = re.search(r"_v(\d{3,5})\.[a-zA-Z0-9]+$", fname, re.IGNORECASE)
+            m = _SCENE_NEXT_VER_RE.search(fname)
             if m:
                 max_v = max(max_v, int(m.group(1)))
         return f"v{max_v + 1:04d}"
@@ -500,14 +658,16 @@ class ProjectRepository:
     ) -> str:
         if not ext.startswith("."):
             ext = f".{ext}"
-        if not version.startswith("v"):
-            version = f"v{int(version):04d}"
-        dept_dir = os.path.join(self.get_shot_dir(project, shot_id), "scenes", department)
+        m_v = re.search(r"(\d+)", str(version or "").strip())
+        norm_ver = f"v{max(1, int(m_v.group(1))):04d}" if m_v else "v0001"
+
+        folder_name = self._resolve_task_folder_name(project, shot_id, department)
+        dept_dir = os.path.join(self.get_shot_dir(project, shot_id), "scenes", folder_name)
         seq, shot = split_shot_id(shot_id)
         norm_id = format_shot_id(seq, shot)
-        tag = task_label or department.lower()
-        fname = f"{norm_id}_{tag}_{version}{ext}"
-        return os.path.join(dept_dir, fname)
+        tag = sanitize_task_name(task_label or folder_name).lower() or "scene"
+        fname = f"{norm_id}_{tag}_{norm_ver}{ext}"
+        return os.path.normpath(os.path.join(dept_dir, fname))
 
     def write_scene_metadata(
         self,
@@ -527,6 +687,47 @@ class ProjectRepository:
                 json.dump(payload, f, indent=2)
         except Exception as e:
             print(f"Warning writing scene metadata: {e}")
+        return meta_path
+
+    def update_scene_metadata(
+        self,
+        scene_filepath: str,
+        comment: Optional[str] = None,
+        artist: Optional[str] = None,
+    ) -> str:
+        """
+        Updates an existing scene's .meta.json sidecar while preserving original user and created_at
+        when only modifying the comment.
+        """
+        base_no_ext, _ = os.path.splitext(scene_filepath)
+        meta_path = f"{base_no_ext}.meta.json"
+        payload: Dict[str, Any] = {}
+        if os.path.isfile(meta_path):
+            try:
+                with open(meta_path, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    payload = loaded
+            except Exception:
+                payload = {}
+
+        if artist is not None and artist.strip():
+            payload["user"] = artist.strip()
+        elif not payload.get("user"):
+            payload["user"] = get_default_artist_name()
+
+        if comment is not None:
+            payload["comment"] = comment
+
+        if not payload.get("created_at"):
+            payload["created_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        payload["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+        try:
+            with open(meta_path, "w", encoding="utf-8") as f:
+                json.dump(payload, f, indent=2)
+        except Exception as e:
+            print(f"Warning updating scene metadata: {e}")
         return meta_path
 
     # =========================================================================

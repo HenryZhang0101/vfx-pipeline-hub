@@ -1,5 +1,6 @@
 """Modular dialog components for the VFX Pipeline Standalone Hub."""
 
+from ui.dialogs.add_task_dialog import AddTaskDialog
 from ui.dialogs.app_settings_dialog import AppSettingsDialog
 from ui.dialogs.batch_qt_export_dialog import BatchQTExportDialog
 from ui.dialogs.create_dcc_scene_dialog import CreateDCCSceneDialog
@@ -14,6 +15,7 @@ from ui.dialogs.shot_properties_dialog import ShotPropertiesDialog
 from ui.dialogs.update_dialog import UpdateDialog
 
 __all__ = [
+    "AddTaskDialog",
     "AppSettingsDialog",
     "BatchQTExportDialog",
     "CreateDCCSceneDialog",

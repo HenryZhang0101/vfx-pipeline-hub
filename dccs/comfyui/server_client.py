@@ -1,0 +1,137 @@
+"""Pure-stdlib HTTP client & YAML path-config helper for communicating with a local ComfyUI server."""
+
+import json
+import os
+import tempfile
+import urllib.error
+import urllib.request
+from typing import Any, Dict, List, Optional, Tuple
+
+from dccs.comfyui import COMFYUI_DEFAULT_HOST, COMFYUI_DEFAULT_PORT
+
+
+def resolve_server_url(extra_args: Optional[List[str]] = None) -> str:
+    """Resolve ComfyUI local HTTP base URL from optional CLI flags (`--listen`, `--port`)."""
+    host = COMFYUI_DEFAULT_HOST
+    port = COMFYUI_DEFAULT_PORT
+    args = list(extra_args or [])
+    i = 0
+    while i < len(args):
+        tok = str(args[i]).strip()
+        if tok == "--port" and i + 1 < len(args):
+            try:
+                port = int(args[i + 1])
+            except ValueError:
+                pass
+            i += 2
+            continue
+        if tok.startswith("--port="):
+            try:
+                port = int(tok.split("=", 1)[1])
+            except ValueError:
+                pass
+        elif tok == "--listen" and i + 1 < len(args) and not str(args[i + 1]).startswith("-"):
+            cand = str(args[i + 1]).split(",")[0].strip()
+            if cand and cand not in ("0.0.0.0", "::"):
+                host = cand
+            i += 2
+            continue
+        elif tok.startswith("--listen="):
+            cand = tok.split("=", 1)[1].split(",")[0].strip()
+            if cand and cand not in ("0.0.0.0", "::"):
+                host = cand
+        i += 1
+    return f"http://{host}:{port}"
+
+
+def _http_get_json(url: str, timeout: float = 1.5) -> Optional[Dict[str, Any]]:
+    req = urllib.request.Request(url, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if resp.status != 200:
+                return None
+            raw = resp.read().decode("utf-8", errors="replace")
+            data = json.loads(raw)
+            return data if isinstance(data, dict) else {"data": data}
+    except Exception:
+        return None
+
+
+def _http_post_json(url: str, payload: Dict[str, Any], timeout: float = 4.0) -> Tuple[bool, Dict[str, Any], str]:
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            data = json.loads(raw) if raw else {}
+            return True, (data if isinstance(data, dict) else {}), ""
+    except urllib.error.HTTPError as e:
+        try:
+            err_body = e.read().decode("utf-8", errors="replace")
+        except Exception:
+            err_body = str(e)
+        return False, {}, f"HTTP {e.code}: {err_body}"
+    except Exception as e:
+        return False, {}, str(e)
+
+
+def ping_comfyui(base_url: str, timeout: float = 1.0) -> bool:
+    """Return True if any ComfyUI HTTP server is listening at `base_url`."""
+    return _http_get_json(f"{base_url.rstrip('/')}/system_stats", timeout=timeout) is not None
+
+
+def ping_pipeline_extension(base_url: str, timeout: float = 1.0) -> Optional[Dict[str, Any]]:
+    """Return ping payload if our VFX Pipeline Hub custom node extension is active on `base_url`."""
+    return _http_get_json(f"{base_url.rstrip('/')}/vfx_pipeline/ping", timeout=timeout)
+
+
+def push_workflow_to_server(
+    base_url: str,
+    workflow_path: str,
+    shot_context: Optional[Dict[str, Any]] = None,
+    timeout: float = 4.0,
+) -> Tuple[bool, str, int]:
+    """
+    Tell a running ComfyUI server (with vfx_pipeline_hub loaded) to switch to and load `workflow_path`.
+    Returns `(ok, message, connected_client_count)`.
+    """
+    ctx = dict(shot_context or {})
+    # Strip large plate lists so the HTTP payload stays tiny and clean
+    ctx.pop("plates", None)
+    payload = {
+        "workflow_path": os.path.normpath(workflow_path),
+        "shot_context": ctx,
+    }
+    ok, data, err = _http_post_json(
+        f"{base_url.rstrip('/')}/vfx_pipeline/load_workflow",
+        payload,
+        timeout=timeout,
+    )
+    if not ok:
+        return False, err or "Failed communicating with ComfyUI server.", 0
+    if not data.get("ok", True):
+        return False, str(data.get("error") or "ComfyUI rejected workflow load."), 0
+    clients = int(data.get("clients", 0))
+    return True, str(data.get("message") or f"Loaded {os.path.basename(workflow_path)}"), clients
+
+
+def write_extra_paths_yaml(custom_nodes_parent_dir: str) -> str:
+    """
+    Write a deterministic temporary YAML config file registering our `custom_nodes` parent
+    directory with ComfyUI via `--extra-model-paths-config` without modifying the ComfyUI install.
+    """
+    norm_dir = os.path.normpath(custom_nodes_parent_dir).replace("\\", "/")
+    yaml_path = os.path.join(tempfile.gettempdir(), "vfx_pipeline_hub_comfy_paths.yaml")
+    content = (
+        "# Auto-generated by VFX Pipeline Workstation Hub — do not edit manually\n"
+        "vfx_pipeline_hub:\n"
+        f"  custom_nodes: \"{norm_dir}\"\n"
+    )
+    with open(yaml_path, "w", encoding="utf-8") as f:
+        f.write(content)
+    return yaml_path

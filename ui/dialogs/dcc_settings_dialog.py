@@ -141,7 +141,7 @@ class DCCSettingsDialog(SidebarSettingsDialog):
             line_edit.setText(os.path.normpath(found[0]))
 
     def _browse_exe(self, line_edit: QLineEdit, title: str) -> None:
-        exe_filter = "Executables (*.exe);;All Files (*.*)" if sys.platform == "win32" else "All Files (*)"
+        exe_filter = "Executables & Launchers (*.exe *.bat *.py);;All Files (*.*)" if sys.platform == "win32" else "All Files (*)"
         chosen, _ = QFileDialog.getOpenFileName(self, f"Select {title} Executable", line_edit.text(), exe_filter)
         if chosen:
             line_edit.setText(os.path.normpath(chosen))

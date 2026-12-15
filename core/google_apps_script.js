@@ -19,7 +19,7 @@
  * 11. In VFX Pipeline Hub, open 'Project Settings > Cloud Sync' and paste the Web app URL into 'Google Sheet Webhook'.
  */
 
-var SCRIPT_VERSION = 4;
+var SCRIPT_VERSION = 5;
 
 var BUILTIN_HEADERS = {
   "Shot ID": true,
@@ -127,7 +127,8 @@ function doPost(e) {
           "Sheet updated successfully",
         last_modified: payload.last_modified,
         thumbnails_uploaded: result.thumbCount || 0,
-        thumbnails_reused: result.reusedCount || 0
+        thumbnails_reused: result.reusedCount || 0,
+        thumbnails_preserved: result.preservedCount || 0
       };
       if (result.driveError) {
         resp.drive_error = result.driveError;
@@ -530,7 +531,43 @@ function applyInteractiveTableFeatures(sheet, headers, shotCount, columnSchema) 
   }
 }
 
+/**
+ * Snapshot existing Shot ID -> thumbnail formula pairs from rows 6+ before clearing the sheet,
+ * so Data-Only pushes preserve existing =IMAGE(...) thumbnails without Drive API calls.
+ */
+function readExistingThumbFormulas(sheet) {
+  var map = {};
+  var lastRow = sheet.getLastRow();
+  var lastCol = sheet.getLastColumn();
+  if (lastRow < 6 || lastCol < 1) {
+    return map;
+  }
+
+  var headers = sheet.getRange(5, 1, 1, lastCol).getValues()[0];
+  var shotColIdx = headers.indexOf("Shot ID") + 1;
+  var thumbColIdx = headers.indexOf("Thumbnails") + 1;
+  if (shotColIdx < 1 || thumbColIdx < 1) {
+    return map;
+  }
+
+  var rowCount = lastRow - 5;
+  var shotVals = sheet.getRange(6, shotColIdx, rowCount, 1).getValues();
+  var thumbFormulas = sheet.getRange(6, thumbColIdx, rowCount, 1).getFormulas();
+  for (var i = 0; i < rowCount; i++) {
+    var sid = shotVals[i][0] !== null && shotVals[i][0] !== undefined ? shotVals[i][0].toString().trim() : "";
+    var formula = thumbFormulas[i][0] ? thumbFormulas[i][0].toString().trim() : "";
+    if (sid && formula) {
+      map[sid] = formula;
+    }
+  }
+  return map;
+}
+
 function writeShotsAndDashboard(sheet, payload) {
+  var deferThumbs = !!payload.defer_thumbnails;
+  var preserveThumbs = !!payload.preserve_thumbnails && !deferThumbs;
+  var preservedThumbs = preserveThumbs ? readExistingThumbFormulas(sheet) : {};
+
   resetSheetStructure(sheet);
 
   var project = payload.project_name || "VFX Project";
@@ -541,7 +578,6 @@ function writeShotsAndDashboard(sheet, payload) {
     "Start TC", "End TC", "Status", "Assign", "Notes"
   ];
   var shots = payload.shots || [];
-  var deferThumbs = !!payload.defer_thumbnails;
   var columnSchema = payload.column_schema || {};
 
   // Row 1: Title
@@ -614,6 +650,7 @@ function writeShotsAndDashboard(sheet, payload) {
   var driveErrorMsg = null;
   var thumbCount = 0;
   var reusedCount = 0;
+  var preservedCount = 0;
   var hasInlineThumbs = !deferThumbs && shots.some(function(s) { return !!s.thumb_b64; });
   var expectThumbs = hasInlineThumbs || !!payload.has_thumbnails;
 
@@ -663,15 +700,35 @@ function writeShotsAndDashboard(sheet, payload) {
     // Apply interactive table features (banding, filter, dropdowns, checkboxes, conditional formatting)
     applyInteractiveTableFeatures(sheet, headers, shots.length, columnSchema);
 
+    // Restore preserved thumbnail formulas when performing a Data-Only push
+    var thumbColIdx = headers.indexOf("Thumbnails") + 1;
+    if (preserveThumbs && !hasInlineThumbs && !deferThumbs && thumbColIdx > 0) {
+      var preservedCol = [];
+      for (var p = 0; p < shots.length; p++) {
+        var psid = shots[p].shot_id !== null && shots[p].shot_id !== undefined
+          ? shots[p].shot_id.toString().trim()
+          : "";
+        var pf = psid ? (preservedThumbs[psid] || "") : "";
+        if (pf) {
+          preservedCol.push([pf]);
+          preservedCount++;
+        } else {
+          preservedCol.push([""]);
+        }
+      }
+      if (preservedCount > 0) {
+        sheet.getRange(6, thumbColIdx, shots.length, 1).setFormulas(preservedCol);
+      }
+    }
+
     // Batched row heights
-    if (expectThumbs) {
+    if (expectThumbs || preservedCount > 0) {
       sheet.setRowHeights(6, shots.length, 54);
     } else {
       sheet.setRowHeights(6, shots.length, 28);
     }
 
     // Inline thumbnail processing (only when not deferred to push_thumbs batches)
-    var thumbColIdx = headers.indexOf("Thumbnails") + 1;
     if (hasInlineThumbs && thumbFolder && thumbColIdx > 0) {
       var formulaCol = [];
       var anyFormula = false;
@@ -705,6 +762,7 @@ function writeShotsAndDashboard(sheet, payload) {
   return {
     thumbCount: thumbCount,
     reusedCount: reusedCount,
+    preservedCount: preservedCount,
     driveError: driveErrorMsg
   };
 }
