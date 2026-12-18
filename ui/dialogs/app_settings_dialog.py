@@ -33,6 +33,7 @@ from config import (
     PIPELINE_OCIO_DIR,
     PIPELINE_ROOT,
     get_default_artist_name,
+    is_network_path,
     load_user_settings,
     open_path_in_os,
     save_user_settings,
@@ -154,6 +155,12 @@ class AppSettingsDialog(SidebarSettingsDialog):
     @staticmethod
     def _format_recent_project_label(vfx_root: str) -> str:
         norm = os.path.normpath(vfx_root)
+        if is_network_path(norm):
+            cached = load_user_settings().get("recent_project_names") or {}
+            proj_name = (cached.get(os.path.normcase(norm)) or "").strip() if isinstance(cached, dict) else ""
+            if not proj_name:
+                proj_name = infer_project_name_from_path(norm)
+            return f"{proj_name}  —  {norm}  [network]"
         exists = os.path.isdir(norm)
         proj_name = ""
         if exists:
@@ -207,7 +214,7 @@ class AppSettingsDialog(SidebarSettingsDialog):
         item = QListWidgetItem(self._format_recent_project_label(norm))
         item.setData(Qt.UserRole, norm)
         item.setToolTip(norm)
-        if not os.path.isdir(norm):
+        if not is_network_path(norm) and not os.path.isdir(norm):
             item.setForeground(QColor("#9B9A97"))
         self.recent_projects_list.addItem(item)
 

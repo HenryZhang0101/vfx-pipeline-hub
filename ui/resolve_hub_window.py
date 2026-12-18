@@ -573,8 +573,8 @@ class ResolveHubWindow(QMainWindow):
             if not self.project.get_shot(sid):
                 self.project.add_shot(Shot(shot_id=sid, name=f"{sid}_plate", dur="65 (2.71s)", status="Pending"))
 
-        register_recent_project(self.project.vfx_root)
-        self.project_bar.select_or_insert(self.project.vfx_root)
+        register_recent_project(self.project.vfx_root, project_name=self.project.name)
+        self.project_bar.select_or_insert(self.project.vfx_root, project_name=self.project.name)
         self.setWindowTitle(f"DaVinci Resolve — {self.project.name} ({self.project.vfx_root})")
         self._columns_sized = False
         self._cached_tl_options = []

@@ -1,7 +1,9 @@
+import copy
 import os
 import shutil
 import subprocess
 import sys
+import threading
 
 
 def _resolve_media_bin(name: str) -> str:
@@ -30,7 +32,7 @@ DEFAULT_OCIO_CONFIG_NAME = "fn-nuke_studio-config-v2.2.0_aces-v1.3_ocio-v2.4.oci
 DEFAULT_OCIO_CONFIG = os.path.join(PIPELINE_OCIO_DIR, DEFAULT_OCIO_CONFIG_NAME)
 PIPELINE_ASSETS_DIR = os.path.join(PIPELINE_ROOT, "assets")
 PIPELINE_ICONS_DIR = os.path.join(PIPELINE_ASSETS_DIR, "icons")
-APP_VERSION = "1.0.3"
+APP_VERSION = "1.0.4"
 GITHUB_REPO = "HenryZhang0101/vfx-pipeline-hub"
 APP_ICON_PNG = os.path.join(PIPELINE_ICONS_DIR, "pipeline_hub.png")
 APP_ICON_ICO = os.path.join(PIPELINE_ICONS_DIR, "pipeline_hub.ico")
@@ -178,8 +180,19 @@ DEFAULT_ENABLED_DCCS = ["nuke", "houdini", "blender", "comfyui"]
 DEFAULT_ENABLED_TOOLS = ["djv_player", "media_ingester", "slate_delivery"]
 DEFAULT_RESOLVE_MARKER_FIELDS = ["status", "assign", "notes"]
 
+_USER_SETTINGS_LOCK = threading.Lock()
+_USER_SETTINGS_CACHE = None  # Tuple[Optional[Tuple[int, int]], dict]
+
 # --- Fusion Persistent Data Key ---
 FUSION_PREF_KEY = "VFXPipelineHub_Sessions"
+
+
+def is_network_path(path: str) -> bool:
+    """Return True for UNC / SMB network paths (e.g. \\\\server\\share) that can stall synchronous os.path checks."""
+    raw = str(path or "").strip()
+    if not raw:
+        return False
+    return raw.startswith("\\\\") or raw.startswith("//")
 
 
 def get_default_artist_name() -> str:
@@ -187,10 +200,8 @@ def get_default_artist_name() -> str:
     return (os.environ.get("USERNAME") or os.environ.get("USER") or "Artist").strip() or "Artist"
 
 
-def load_user_settings() -> dict:
-    """Loads persistent user settings (enabled modules, custom executable paths, recent projects)."""
-    import json
-    defaults = {
+def _default_user_settings() -> dict:
+    return {
         "enabled_dccs": list(DEFAULT_ENABLED_DCCS),
         "enabled_tools": list(DEFAULT_ENABLED_TOOLS),
         "dcc_paths": {},
@@ -200,6 +211,7 @@ def load_user_settings() -> dict:
         "dcc_default_launch": True,
         "tool_paths": {},
         "recent_projects": [],
+        "recent_project_names": {},
         "last_project_root": "",
         "default_projects_root": "",
         "ffmpeg_path": "",
@@ -213,10 +225,40 @@ def load_user_settings() -> dict:
         "resolve_marker_fields": list(DEFAULT_RESOLVE_MARKER_FIELDS),
         "fusion_exporter_prefs": {},
         "auto_save_excel": True,
+        "default_ingest_method": "",
+        "converter_presets": {},
         "github_repo": "",
         "check_updates_on_startup": True,
     }
-    if os.path.isfile(USER_SETTINGS_PATH):
+
+
+def _stat_user_settings():
+    try:
+        st = os.stat(USER_SETTINGS_PATH)
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def invalidate_user_settings_cache() -> None:
+    """Clear the in-memory user_settings.json cache."""
+    global _USER_SETTINGS_CACHE
+    with _USER_SETTINGS_LOCK:
+        _USER_SETTINGS_CACHE = None
+
+
+def load_user_settings() -> dict:
+    """Loads persistent user settings with an mtime-checked in-memory cache."""
+    global _USER_SETTINGS_CACHE
+    import json
+
+    sig = _stat_user_settings()
+    with _USER_SETTINGS_LOCK:
+        if _USER_SETTINGS_CACHE is not None and _USER_SETTINGS_CACHE[0] == sig:
+            return copy.deepcopy(_USER_SETTINGS_CACHE[1])
+
+    defaults = _default_user_settings()
+    if sig is not None:
         try:
             with open(USER_SETTINGS_PATH, "r", encoding="utf-8") as f:
                 data = json.load(f)
@@ -224,6 +266,9 @@ def load_user_settings() -> dict:
                 defaults.update(data)
         except Exception as e:
             print(f"Warning loading user_settings.json: {e}")
+
+    with _USER_SETTINGS_LOCK:
+        _USER_SETTINGS_CACHE = (sig, copy.deepcopy(defaults))
     return defaults
 
 
@@ -322,12 +367,16 @@ def list_bundled_ocio_configs() -> list:
 
 def save_user_settings(settings: dict) -> bool:
     """Saves persistent user settings to user_settings.json."""
+    global _USER_SETTINGS_CACHE
     import json
     try:
         current = load_user_settings()
         current.update(settings)
         with open(USER_SETTINGS_PATH, "w", encoding="utf-8") as f:
             json.dump(current, f, indent=2)
+        sig = _stat_user_settings()
+        with _USER_SETTINGS_LOCK:
+            _USER_SETTINGS_CACHE = (sig, copy.deepcopy(current))
         return True
     except Exception as e:
         print(f"Error saving user_settings.json: {e}")
@@ -342,4 +391,48 @@ def is_auto_save_excel_enabled() -> bool:
 def set_auto_save_excel_enabled(enabled: bool) -> bool:
     """Persist the Auto-Save Excel toggle to user_settings.json."""
     return save_user_settings({"auto_save_excel": bool(enabled)})
+
+
+def get_default_ingest_method() -> str:
+    """Return user's saved default ingest method ('hardlink', 'copy', or '' for auto)."""
+    raw = str(load_user_settings().get("default_ingest_method") or "").strip().lower()
+    if raw in ("hardlink", "copy"):
+        return raw
+    return ""
+
+
+def set_default_ingest_method(method: str) -> bool:
+    """Persist user's preferred ingest method ('hardlink', 'copy', or '' for auto)."""
+    cleaned = str(method or "").strip().lower()
+    if cleaned not in ("hardlink", "copy", ""):
+        cleaned = ""
+    return save_user_settings({"default_ingest_method": cleaned})
+
+
+def get_converter_presets() -> dict:
+    """Return user-saved Media Converter presets from user_settings.json."""
+    raw = load_user_settings().get("converter_presets")
+    return dict(raw) if isinstance(raw, dict) else {}
+
+
+def save_converter_preset(name: str, preset_data: dict) -> bool:
+    """Save or overwrite a named custom Media Converter preset in user_settings.json."""
+    clean_name = str(name or "").strip()
+    if not clean_name or not isinstance(preset_data, dict):
+        return False
+    presets = get_converter_presets()
+    presets[clean_name] = dict(preset_data)
+    return save_user_settings({"converter_presets": presets})
+
+
+def delete_converter_preset(name: str) -> bool:
+    """Delete a named custom Media Converter preset from user_settings.json."""
+    clean_name = str(name or "").strip()
+    if not clean_name:
+        return False
+    presets = get_converter_presets()
+    if clean_name in presets:
+        presets.pop(clean_name, None)
+        return save_user_settings({"converter_presets": presets})
+    return False
 

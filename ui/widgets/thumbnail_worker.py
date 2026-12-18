@@ -224,6 +224,7 @@ class _ThumbnailWorkerThread(QThread):
                     media_dict.get("category", "media"),
                     media_dict.get("identifier", "plate"),
                     media_dict.get("version", "v0001"),
+                    variation=media_dict.get("variation") or media_dict.get("aov", ""),
                 )
                 if not force and out_expected and os.path.isfile(out_expected) and os.path.getsize(out_expected) > 0:
                     return
@@ -231,7 +232,7 @@ class _ThumbnailWorkerThread(QThread):
                 if out and not self._is_stale(gen, m_gen, kind):
                     self.media_thumbnail_ready.emit(
                         media_dict.get("shot_id", ""),
-                        media_dict.get("version_dir", ""),
+                        media_dict.get("folder_path") or media_dict.get("version_dir", ""),
                         out,
                     )
 
@@ -253,7 +254,7 @@ class _ThumbnailWorkerThread(QThread):
                     if media_dict and media_dict.get("thumb_path"):
                         self.media_thumbnail_ready.emit(
                             shot.shot_id,
-                            media_dict.get("version_dir", ""),
+                            media_dict.get("folder_path") or media_dict.get("version_dir", ""),
                             media_dict["thumb_path"],
                         )
                     self.shot_thumbnail_ready.emit(shot.shot_id, out)
@@ -278,7 +279,9 @@ class _ThumbnailWorkerThread(QThread):
                         if out_m and (force or not existed):
                             generated += 1
                             self.media_thumbnail_ready.emit(
-                                sh.shot_id, m.get("version_dir", ""), out_m
+                                sh.shot_id,
+                                m.get("folder_path") or m.get("version_dir", ""),
+                                out_m,
                             )
                     if self._is_stale(gen, m_gen, kind):
                         break
@@ -374,6 +377,7 @@ class ThumbnailService(QObject):
             media_dict.get("category", "media"),
             media_dict.get("identifier", "plate"),
             media_dict.get("version", "v0001"),
+            variation=media_dict.get("variation") or media_dict.get("aov", ""),
         )
         key = f"media:{out}:{'1' if force else '0'}"
         self._worker.enqueue(key, ("media", project, self._snapshot_media(media_dict), force), priority=priority)
@@ -390,7 +394,7 @@ class ThumbnailService(QObject):
         if not project or not shot or not shot.shot_id:
             return
         out = get_shot_thumbnail_path(project, shot.shot_id)
-        key = f"shot:{out}:{'1' if force else '0'}:{media_dict.get('version_dir', '') if media_dict else ''}"
+        key = f"shot:{out}:{'1' if force else '0'}:{(media_dict.get('folder_path') or media_dict.get('version_dir', '')) if media_dict else ''}"
         self._worker.enqueue(
             key,
             ("shot", project, repo, shot, force, self._snapshot_media(media_dict) if media_dict else None),

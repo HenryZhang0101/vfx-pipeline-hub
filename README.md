@@ -6,10 +6,10 @@ A cross-platform (Windows & macOS) VFX project management, media review, DCC lau
 
 ## 1. What's Included
 
-- **VFX Project Manager** (`Launch_Project_Manager.bat` / `.command`): Shot & sequence tracker, 16:9 thumbnail previews, custom shot properties, multi-shot Media Manager, plate/asset ingester, DJV review & A/B compare, Slate + QuickTime Review/Delivery export, Excel import/export, and optional Google Sheets sync.
-- **VFX DCC Launcher** (`Launch_DCC_Launcher.bat` / `.command`): Quick scene creation, versioning, and environment-configured launching for **Nuke / NukeX**, **Houdini**, and **Blender** (including Nuke 16+ Media Loader & Pipeline Write node).
+- **VFX Project Manager** (`Launch_Project_Manager.bat` / `.command`): Shot & sequence tracker, 16:9 thumbnail previews, custom shot properties, collapsible **Version → Variations** Media Manager with inline editable Notes, bottom Detail Inspector, and copy-safe drag-out to Frame.io / Explorer / DCCs, drag-and-drop multi-media batch ingester (auto-detect Seq/Shot/Identifier/Variation/Version, Hardlink/Copy, Dropbox-safe `media.meta.json`), DJV review & A/B compare, complete **Media Converter** (optional Frame 1000 Slate, OpenColorIO ACES/OCIO v2.4 & `.cube` LUT color transforms, H.264/H.265/ProRes/DNxHR & EXR/DPX/PNG/TIFF codecs, resolution/scaling, nested variation output), Excel import/export, and optional Google Sheets sync.
+- **VFX DCC Launcher** (`Launch_DCC_Launcher.bat` / `.command`): Quick scene creation, versioning, and environment-configured launching for **Nuke / NukeX**, **Houdini**, **Blender**, and **ComfyUI** (including Nuke 16+ Media Loader & Pipeline Write node, and ComfyUI pipeline nodes).
 - **DaVinci Resolve Utility Hub**: Runs inside DaVinci Resolve (`Workspace -> Scripts -> Utility -> VFX_Pipeline_Hub`) for timeline scanning, plate export (including *Render as Comp*), shot loading, and timeline marker sync.
-- **Bundled Tools**: Portable Python + Qt runtime (Windows), FFmpeg & FFprobe (Windows), DJV media player (Windows), and ACES 1.3 Studio OCIO config.
+- **Bundled Tools**: Portable Python + Qt + OpenColorIO runtime (Windows), FFmpeg & FFprobe (Windows), DJV media player (Windows), and ACES 1.3 Studio OCIO config.
 
 ---
 
@@ -18,7 +18,7 @@ A cross-platform (Windows & macOS) VFX project management, media review, DCC lau
 ### Windows (Zero-Install Portable)
 1. Extract the release folder to a permanent location (e.g., `C:\Tools\VFX_Pipeline_Hub` or a shared studio drive).
 2. Double-click **`Setup_Windows.bat`** to:
-   - Verify bundled Python, Qt, Pillow, FFmpeg, DJV, and OCIO.
+   - Verify bundled Python, Qt, Pillow, OpenColorIO, FFmpeg, DJV, and OCIO.
    - Install the **DaVinci Resolve Utility** script (`VFX_Pipeline_Hub.py`).
    - Optionally create **Desktop shortcuts** for Project Manager and DCC Launcher.
 3. Launch using the Desktop shortcuts or **`Launch_Project_Manager.bat`** / **`Launch_DCC_Launcher.bat`**.

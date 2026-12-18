@@ -32,7 +32,13 @@ from core.models import Project, PropertyType, Shot, ShotProperty, parse_fps_val
 from core.models.project import resolve_shot_thumb_path
 from core.storage import ProjectRepository
 from tools import ToolRegistry
-from ui.theme import get_active_stylesheet
+from ui.theme import UI_FONT_FAMILY, get_active_stylesheet
+from ui.widgets.drop_overlay import (
+    DropOverlayWidget,
+    event_pos_point,
+    extract_local_drop_paths,
+    has_local_drop_paths,
+)
 from ui.widgets.property_delegate import (
     PROP_DEF_ROLE,
     PROP_VALUE_ROLE,
@@ -52,7 +58,14 @@ _DELEGATE_PROP_TYPES = frozenset({
     PropertyType.FPS,
 })
 
-_BOLD_FONT = QFont("Segoe UI", 10, QFont.Bold)
+_BOLD_FONT: Optional[QFont] = None
+
+
+def _bold_font() -> QFont:
+    global _BOLD_FONT
+    if _BOLD_FONT is None:
+        _BOLD_FONT = QFont(UI_FONT_FAMILY, 10, QFont.Bold)
+    return _BOLD_FONT
 
 
 class ShotTableModel(QAbstractTableModel):
@@ -188,7 +201,7 @@ class ShotTableModel(QAbstractTableModel):
             if role == Qt.DisplayRole:
                 return s.shot_id
             if role == Qt.FontRole:
-                return _BOLD_FONT
+                return _bold_font()
             return None
 
         if col == 2:
@@ -339,9 +352,11 @@ class ShotExplorerPanel(QWidget):
     play_latest_in_djv_requested = Signal()
     generate_thumbnails_requested = Signal()
     set_custom_thumbnail_requested = Signal()
+    files_dropped = Signal(list, str)  # (paths, fallback_shot_id)
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
+        self.setAcceptDrops(True)
         self._shots: List[Shot] = []
         self._project: Optional[Project] = None
         self._repo: Optional[ProjectRepository] = None
@@ -355,6 +370,7 @@ class ShotExplorerPanel(QWidget):
         self._search_timer.timeout.connect(self._apply_shot_filter)
 
         self._build_ui()
+        self._drop_overlay = DropOverlayWidget(self)
 
     def _build_ui(self):
         layout = QVBoxLayout(self)
@@ -390,6 +406,7 @@ class ShotExplorerPanel(QWidget):
 
         self.shot_table = QTableView(self)
         self.shot_table.setModel(self._proxy)
+        self.shot_table.setAcceptDrops(False)  # Bubble OS file drops to ShotExplorerPanel
         self.shot_table.setMouseTracking(True)
         self.shot_table.verticalHeader().setVisible(False)
         self.shot_table.verticalHeader().setSectionResizeMode(QHeaderView.Fixed)
@@ -585,7 +602,9 @@ class ShotExplorerPanel(QWidget):
             target_proxy_row = 0
 
         if target_proxy_row >= 0:
+            self._updating_ui = True
             self.shot_table.selectRow(target_proxy_row)
+            self._updating_ui = False
             self._on_selection_changed()
         else:
             self.shot_selected.emit(None)
@@ -808,6 +827,10 @@ class ShotExplorerPanel(QWidget):
                 menu.addSeparator()
                 act_ing = menu.addAction("Ingest Media to Shot...")
                 act_ing.triggered.connect(self.ingest_requested.emit)
+            if self._tool_registry and self._tool_registry.is_enabled("slate_delivery"):
+                conv_lbl = f"Convert Latest Media ({count} shots)..." if count > 1 else "Convert Latest Media..."
+                act_conv = menu.addAction(conv_lbl)
+                act_conv.triggered.connect(lambda: self.qt_export_from_shots_requested.emit("qt_review"))
 
             menu.addSeparator()
             act_dir = menu.addAction("Open Shot Folder")
@@ -830,3 +853,59 @@ class ShotExplorerPanel(QWidget):
         act_manage.triggered.connect(self.manage_properties_requested.emit)
 
         menu.exec_(self.shot_table.viewport().mapToGlobal(pos))
+
+    def _shot_id_at_panel_pos(self, panel_pos) -> str:
+        vp = self.shot_table.viewport()
+        vp_pos = vp.mapFrom(self, panel_pos)
+        if not vp.rect().contains(vp_pos):
+            return ""
+        proxy_idx = self.shot_table.indexAt(vp_pos)
+        if not proxy_idx.isValid():
+            return ""
+        src_idx = self._proxy.mapToSource(proxy_idx)
+        rec = self._model.shot_at(src_idx.row())
+        return rec.shot_id if rec else ""
+
+    def _update_drop_overlay_for_pos(self, panel_pos) -> None:
+        hovered_sid = self._shot_id_at_panel_pos(panel_pos)
+        if hovered_sid:
+            subtitle = f"Auto-detect Sequence & Shot (fallback target: {hovered_sid})"
+        else:
+            subtitle = "Auto-detect Sequence, Shot, Identifier, Variation & Version"
+        self._drop_overlay.show_overlay("Drop Media to Ingest", subtitle)
+
+    def dragEnterEvent(self, event) -> None:
+        if event.source() is not None:
+            event.ignore()
+            return
+        if has_local_drop_paths(event.mimeData()):
+            event.acceptProposedAction()
+            self._update_drop_overlay_for_pos(event_pos_point(event))
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event) -> None:
+        if has_local_drop_paths(event.mimeData()):
+            event.acceptProposedAction()
+            self._update_drop_overlay_for_pos(event_pos_point(event))
+        else:
+            event.ignore()
+
+    def dragLeaveEvent(self, event) -> None:
+        self._drop_overlay.hide_overlay()
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event) -> None:
+        self._drop_overlay.hide_overlay()
+        paths = extract_local_drop_paths(event.mimeData())
+        if paths:
+            fallback_sid = self._shot_id_at_panel_pos(event_pos_point(event))
+            event.acceptProposedAction()
+            self.files_dropped.emit(paths, fallback_sid)
+        else:
+            event.ignore()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if self._drop_overlay.isVisible():
+            self._drop_overlay.setGeometry(self.rect())

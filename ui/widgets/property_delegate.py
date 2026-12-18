@@ -27,7 +27,7 @@ from core.models import (
     format_fps_value,
     parse_fps_value,
 )
-from ui.theme import get_active_stylesheet
+from ui.theme import UI_FONT_FAMILY, draw_chevron, get_active_stylesheet
 from ui.widgets.property_widgets import (
     build_options_for_property,
     make_color_dot_icon,
@@ -129,7 +129,7 @@ class PropertyPillDelegate(QStyledItemDelegate):
             bg = QColor("#2C2C2C" if hovered else "#202020")
             border = QColor("#3E3E3E" if hovered else "#2F2F2F")
             fg = QColor("#E3E2E0" if hovered else "#7C7B78")
-            font = QFont("Segoe UI", 9, QFont.Medium)
+            font = QFont(UI_FONT_FAMILY, 9, QFont.Medium)
             label = "—"
         else:
             cmap = self._color_lookup(prop, project)
@@ -137,7 +137,7 @@ class PropertyPillDelegate(QStyledItemDelegate):
             bg = QColor(c.red(), c.green(), c.blue(), 92 if hovered else 61)
             border = c.lighter(125) if hovered else QColor(c.red(), c.green(), c.blue(), 140)
             fg = QColor("#F1F0EE")
-            font = QFont("Segoe UI", 9, QFont.DemiBold)
+            font = QFont(UI_FONT_FAMILY, 9, QFont.DemiBold)
             label = val_str
 
         painter.fillPath(path, bg)
@@ -153,8 +153,7 @@ class PropertyPillDelegate(QStyledItemDelegate):
         painter.drawText(text_rect, Qt.AlignVCenter | Qt.AlignLeft, elided)
 
         arrow_rect = QRectF(pill_rect.right() - arrow_w - 4, pill_rect.y(), arrow_w, pill_rect.height())
-        painter.setPen(QColor("#9B9A97"))
-        painter.drawText(arrow_rect, Qt.AlignCenter, "▾")
+        draw_chevron(painter, arrow_rect, direction="down", color="#9B9A97", half_span=2.8)
 
     def _paint_multi_pills(
         self,
@@ -222,8 +221,7 @@ class PropertyPillDelegate(QStyledItemDelegate):
             painter.drawText(b_rect, Qt.AlignCenter, badge_txt)
 
         arrow_rect = QRectF(outer_rect.right() - 16.0, outer_rect.y(), 14.0, outer_rect.height())
-        painter.setPen(QColor("#9B9A97"))
-        painter.drawText(arrow_rect, Qt.AlignCenter, "▾")
+        draw_chevron(painter, arrow_rect, direction="down", color="#9B9A97", half_span=2.8)
 
     def _paint_fps_pill(
         self,
@@ -248,20 +246,20 @@ class PropertyPillDelegate(QStyledItemDelegate):
             bg = QColor("#2C2C2C" if hovered else "#202020")
             border = QColor("#3E3E3E" if hovered else "#2F2F2F")
             fg = QColor("#E3E2E0" if hovered else "#9B9A97")
-            font = QFont("Segoe UI", 9, QFont.Normal)
+            font = QFont(UI_FONT_FAMILY, 9, QFont.Normal)
             label = f"{proj_fps:g} fps"
         elif differs_from_default:
             c = normalize_qcolor("#C26D2D")
             bg = QColor(c.red(), c.green(), c.blue(), 92 if hovered else 61)
             border = c.lighter(125) if hovered else QColor(c.red(), c.green(), c.blue(), 145)
             fg = QColor("#F1F0EE")
-            font = QFont("Segoe UI", 9, QFont.DemiBold)
+            font = QFont(UI_FONT_FAMILY, 9, QFont.DemiBold)
             label = f"{shot_fps:g} fps"
         else:
             bg = QColor("#343434" if hovered else "#282828")
             border = QColor("#4A4A4A" if hovered else "#3A3A3A")
             fg = QColor("#F1F0EE")
-            font = QFont("Segoe UI", 9, QFont.Medium)
+            font = QFont(UI_FONT_FAMILY, 9, QFont.Medium)
             label = f"{shot_fps:g} fps"
 
         painter.fillPath(path, bg)
@@ -277,8 +275,7 @@ class PropertyPillDelegate(QStyledItemDelegate):
         painter.drawText(text_rect, Qt.AlignVCenter | Qt.AlignLeft, elided)
 
         arrow_rect = QRectF(pill_rect.right() - arrow_w - 4, pill_rect.y(), arrow_w, pill_rect.height())
-        painter.setPen(QColor("#9B9A97"))
-        painter.drawText(arrow_rect, Qt.AlignCenter, "▾")
+        draw_chevron(painter, arrow_rect, direction="down", color="#9B9A97", half_span=2.8)
 
     def _paint_date_pill(self, painter: QPainter, rect: QRect, val_str: str, hovered: bool) -> None:
         pill_h = min(26, max(20, rect.height()))
@@ -290,7 +287,7 @@ class PropertyPillDelegate(QStyledItemDelegate):
         painter.setPen(QPen(QColor("#3E3E3E" if hovered else "#2F2F2F"), 1.0))
         painter.drawPath(path)
 
-        font = QFont("Segoe UI", 9, QFont.Medium if val_str else QFont.Normal)
+        font = QFont(UI_FONT_FAMILY, 9, QFont.Medium if val_str else QFont.Normal)
         painter.setFont(font)
         painter.setPen(QColor("#E3E2E0" if val_str else ("#E3E2E0" if hovered else "#7C7B78")))
         painter.drawText(pill_rect.adjusted(8, 0, -6, 0), Qt.AlignVCenter | Qt.AlignLeft, val_str or "—")

@@ -2,29 +2,38 @@
 
 import json
 import os
-from typing import Optional
+from typing import Dict, Optional
 
 from qtpy.QtCore import Signal
 from qtpy.QtWidgets import QComboBox, QFileDialog, QHBoxLayout, QPushButton, QWidget
 
-from config import load_user_settings
+from config import is_network_path, load_user_settings
 from core.models.project import infer_project_name_from_path
 from core.storage import ProjectRepository
 from ui.controllers import get_saved_recent_projects
 
 
-def _format_project_combo_label(vfx_root: str) -> str:
+def _format_project_combo_label(
+    vfx_root: str,
+    *,
+    project_name: str = "",
+    cached_names: Optional[Dict[str, str]] = None,
+    read_disk: bool = False,
+) -> str:
     norm = os.path.normpath(vfx_root)
-    proj_json = os.path.join(norm, "project.json")
-    proj_name = ""
-    if os.path.isfile(proj_json):
-        try:
-            with open(proj_json, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            if isinstance(data, dict):
-                proj_name = (data.get("name") or "").strip()
-        except Exception:
-            pass
+    proj_name = (project_name or "").strip()
+    if not proj_name and cached_names:
+        proj_name = (cached_names.get(os.path.normcase(norm)) or "").strip()
+    if not proj_name and read_disk and not is_network_path(norm):
+        proj_json = os.path.join(norm, "project.json")
+        if os.path.isfile(proj_json):
+            try:
+                with open(proj_json, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    proj_name = (data.get("name") or "").strip()
+            except Exception:
+                pass
     if not proj_name:
         proj_name = infer_project_name_from_path(norm)
     return f"{proj_name}  ({norm})"
@@ -60,13 +69,14 @@ class ProjectSelectorBar(QWidget):
             layout.addWidget(self.refresh_btn)
 
     def populate(self, initial_root: str = "") -> str:
-        """Populate recent projects strictly from user_settings.json (no drive auto-scan)."""
+        """Populate recent projects strictly from user_settings.json (no drive auto-scan or UNC blocking)."""
         recents = get_saved_recent_projects(initial_root)
+        cached_names = load_user_settings().get("recent_project_names")
+        names_map = cached_names if isinstance(cached_names, dict) else None
         self.project_combo.blockSignals(True)
         self.project_combo.clear()
         for r in recents:
-            if os.path.isdir(r):
-                self.project_combo.addItem(_format_project_combo_label(r), r)
+            self.project_combo.addItem(_format_project_combo_label(r, cached_names=names_map), r)
         self.project_combo.blockSignals(False)
 
         if self.project_combo.count() > 0:
@@ -80,15 +90,16 @@ class ProjectSelectorBar(QWidget):
         prev_root = self.current_root() if preserve_current else ""
         prev_key = os.path.normcase(os.path.normpath(prev_root)) if prev_root else ""
         recents = get_saved_recent_projects()
+        cached_names = load_user_settings().get("recent_project_names")
+        names_map = cached_names if isinstance(cached_names, dict) else None
 
         self.project_combo.blockSignals(True)
         self.project_combo.clear()
         match_idx = -1
-        for idx, r in enumerate(recents):
-            if os.path.isdir(r):
-                self.project_combo.addItem(_format_project_combo_label(r), r)
-                if prev_key and os.path.normcase(os.path.normpath(r)) == prev_key:
-                    match_idx = self.project_combo.count() - 1
+        for r in recents:
+            self.project_combo.addItem(_format_project_combo_label(r, cached_names=names_map), r)
+            if prev_key and os.path.normcase(os.path.normpath(r)) == prev_key:
+                match_idx = self.project_combo.count() - 1
         if match_idx >= 0:
             self.project_combo.setCurrentIndex(match_idx)
             self._current_root = self.project_combo.currentData() or ""
@@ -99,9 +110,20 @@ class ProjectSelectorBar(QWidget):
             self._current_root = ""
         self.project_combo.blockSignals(False)
 
-    def select_or_insert(self, root_dir: str) -> None:
-        norm = ProjectRepository.resolve_vfx_root(root_dir)
-        label = _format_project_combo_label(norm)
+    def select_or_insert(self, root_dir: str, project_name: str = "") -> None:
+        norm = (
+            os.path.normpath(root_dir)
+            if is_network_path(root_dir)
+            else ProjectRepository.resolve_vfx_root(root_dir)
+        )
+        cached_names = load_user_settings().get("recent_project_names")
+        names_map = cached_names if isinstance(cached_names, dict) else None
+        label = _format_project_combo_label(
+            norm,
+            project_name=project_name,
+            cached_names=names_map,
+            read_disk=not bool(project_name),
+        )
         idx = self.project_combo.findData(norm)
         if idx < 0:
             self.project_combo.blockSignals(True)

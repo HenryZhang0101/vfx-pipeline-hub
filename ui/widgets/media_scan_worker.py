@@ -7,7 +7,6 @@ from typing import Dict, List, Optional, Tuple
 
 from qtpy.QtCore import QObject, QThread, Signal
 
-from core.io.excel import save_shots_to_excel
 from core.models import MediaItem, Project, Shot
 from core.storage import ProjectRepository
 
@@ -132,11 +131,16 @@ class ExcelExportWorker(QThread):
             except queue.Empty:
                 break
         self._queue.put(payload)
+        if not self.isRunning():
+            self.start()
 
     def request_stop(self) -> None:
-        self._queue.put(None)
+        if self.isRunning():
+            self._queue.put(None)
 
     def run(self) -> None:
+        from core.io.excel import save_shots_to_excel
+
         while True:
             item = self._queue.get()
             if item is None:

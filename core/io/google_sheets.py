@@ -3,9 +3,6 @@ import hashlib
 import io
 import json
 import os
-import socket
-import urllib.error
-import urllib.request
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -238,6 +235,9 @@ def _parse_json_response(raw_bytes: bytes) -> Dict[str, Any]:
 
 
 def _format_network_error(prefix: str, exc: Exception) -> str:
+    import socket
+    import urllib.error
+
     msg = str(exc)
     is_timeout = (
         isinstance(exc, (TimeoutError, socket.timeout))
@@ -265,6 +265,8 @@ class GoogleSheetSyncClient:
         return bool(self.webhook_url and self.webhook_url.startswith("http"))
 
     def _post_json(self, body: Dict[str, Any], timeout: int) -> Dict[str, Any]:
+        import urllib.request
+
         req = urllib.request.Request(
             self.webhook_url,
             data=json.dumps(body).encode("utf-8"),
@@ -277,6 +279,8 @@ class GoogleSheetSyncClient:
     def get_remote_meta(self, timeout: int = META_TIMEOUT) -> Tuple[bool, str, Dict[str, Any]]:
         if not self.is_configured():
             return False, "Google Sheet Webhook URL is not configured.", {}
+        import urllib.request
+
         sep = "&" if "?" in self.webhook_url else "?"
         query_url = f"{self.webhook_url}{sep}action=get_meta"
         try:
@@ -295,6 +299,8 @@ class GoogleSheetSyncClient:
     def pull_all_shots(self, timeout: int = PULL_TIMEOUT) -> Tuple[bool, str, List[Dict[str, Any]], Dict[str, Any]]:
         if not self.is_configured():
             return False, "Google Sheet Webhook URL is not configured.", [], {}
+        import urllib.request
+
         sep = "&" if "?" in self.webhook_url else "?"
         query_url = f"{self.webhook_url}{sep}action=get_all"
         try:

@@ -70,6 +70,7 @@ def get_media_thumbnail_path(
     category: str,
     identifier: str,
     version: str,
+    variation: str = "",
 ) -> str:
     """Returns canonical media thumbnail path under <vfx_root>/_thumbnails/media/<shot_id>/."""
     if not project or not project.thumbnails_dir or not shot_id:
@@ -79,12 +80,18 @@ def get_media_thumbnail_path(
     cat_tok = _sanitize_token(category or "media")
     id_tok = _sanitize_token(identifier or "plate")
     ver_tok = _sanitize_token(version or "v0001")
+    var_raw = (variation or "").strip()
+    if var_raw:
+        var_tok = _sanitize_token(var_raw)
+        fname = f"{cat_tok}_{id_tok}_{ver_tok}_{var_tok}.png"
+    else:
+        fname = f"{cat_tok}_{id_tok}_{ver_tok}.png"
     return os.path.normpath(
         os.path.join(
             project.thumbnails_dir,
             "media",
             norm_id,
-            f"{cat_tok}_{id_tok}_{ver_tok}.png",
+            fname,
         )
     )
 
@@ -306,6 +313,7 @@ def generate_media_thumbnail(
         media_dict.get("category", "media"),
         media_dict.get("identifier", "plate"),
         media_dict.get("version", "v0001"),
+        variation=media_dict.get("variation") or media_dict.get("aov", ""),
     )
     if not out_png:
         return None
@@ -327,25 +335,28 @@ def generate_media_thumbnail(
 def pick_best_shot_media(media_items: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     """
     Selects the best playable media item to represent a shot:
-      1. Latest 'comp'
-      2. Latest 'plate'
-      3. Latest playable 'media' item
+      1. Latest primary 'comp'
+      2. Latest primary 'plate'
+      3. Latest primary playable 'media' item (falling back to variations only if no primary exists)
     """
     playable = [m for m in media_items if m.get("is_playable")]
     if not playable:
         return None
 
+    primaries = [m for m in playable if not (m.get("variation") or m.get("aov"))]
+    candidates = primaries or playable
+
     for preferred_id in ("comp", "plate"):
         matches = [
-            m for m in playable
+            m for m in candidates
             if (m.get("identifier") or "").strip().lower() == preferred_id
         ]
         if matches:
             matches.sort(key=lambda m: (m.get("version") or "").lower(), reverse=True)
             return matches[0]
 
-    media_only = [m for m in playable if m.get("category") == "media"]
-    pool = media_only or playable
+    media_only = [m for m in candidates if m.get("category") == "media"]
+    pool = media_only or candidates
     pool.sort(key=lambda m: (m.get("version") or "").lower(), reverse=True)
     return pool[0]
 

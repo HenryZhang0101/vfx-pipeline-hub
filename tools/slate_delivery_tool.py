@@ -1,3 +1,4 @@
+from dataclasses import dataclass, field
 import datetime
 import fractions
 import json
@@ -9,9 +10,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Callable, Dict, List, Optional, Tuple
-
-from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from config import (
     DEFAULT_EXPORT_FOLDER,
@@ -19,12 +18,22 @@ from config import (
     FOLDER_EXPORTS,
     PIPELINE_ASSETS_DIR,
     SEQUENCE_EXTENSIONS,
+    get_default_artist_name,
     get_ffmpeg_bin,
     get_ffprobe_bin,
     get_slate_logo_path,
     load_user_settings,
 )
+from core.color import (
+    ColorTransformSpec,
+    build_ffmpeg_color_filters,
+    inspect_ocio_config,
+)
+from core.storage import MEDIA_META_FILENAME, ProjectRepository
+from core.thumbnails import generate_media_thumbnail
+from core.timecode import format_shot_id, split_shot_id
 from tools.base_tool import BaseToolPlugin
+from tools.media_ingester import normalize_version_str, sanitize_filename_stem, sanitize_path_token
 
 
 # ---------------------------------------------------------------------------
@@ -127,6 +136,8 @@ def _get_bold_font_path() -> Optional[str]:
 
 
 def _load_font(size_px: int):
+    from PIL import ImageFont
+
     font_path = _get_bold_font_path()
     size_px = max(10, int(size_px))
     if font_path:
@@ -169,6 +180,8 @@ def render_slate_image(
     Render the 1-frame VFX Review Slate card (Frame 1000) matching the calibrated
     1080p normalized Fusion slate layout.
     """
+    from PIL import Image, ImageDraw, ImageEnhance, ImageFilter
+
     W = int(width)
     H = int(height)
 
@@ -313,6 +326,506 @@ def render_slate_image(
         os.makedirs(os.path.dirname(os.path.abspath(output_slate_png)), exist_ok=True)
         final_rgb.save(output_slate_png, format="PNG")
     return output_slate_png
+
+
+# ---------------------------------------------------------------------------
+# Media Converter Specifications: Codecs, Resolution Scaling & Built-in Presets
+# ---------------------------------------------------------------------------
+
+CODEC_PROFILES: List[Dict[str, Any]] = [
+    # Video Codecs
+    {
+        "id": "h264",
+        "label": "H.264 (AVC)",
+        "group": "Video",
+        "kind": "video",
+        "containers": [".mov", ".mp4"],
+        "default_ext": ".mov",
+        "supports_crf": True,
+        "default_crf": 16,
+        "requires_even": True,
+        "supports_alpha": False,
+        "pix_fmt": "yuv420p",
+    },
+    {
+        "id": "h265",
+        "label": "H.265 (HEVC)",
+        "group": "Video",
+        "kind": "video",
+        "containers": [".mp4", ".mov"],
+        "default_ext": ".mp4",
+        "supports_crf": True,
+        "default_crf": 18,
+        "requires_even": True,
+        "supports_alpha": False,
+        "pix_fmt": "yuv420p",
+    },
+    {
+        "id": "prores_proxy",
+        "label": "Apple ProRes 422 Proxy",
+        "group": "Video",
+        "kind": "video",
+        "containers": [".mov"],
+        "default_ext": ".mov",
+        "prores_profile": "0",
+        "requires_even": True,
+        "supports_alpha": False,
+        "pix_fmt": "yuv422p10le",
+    },
+    {
+        "id": "prores_lt",
+        "label": "Apple ProRes 422 LT",
+        "group": "Video",
+        "kind": "video",
+        "containers": [".mov"],
+        "default_ext": ".mov",
+        "prores_profile": "1",
+        "requires_even": True,
+        "supports_alpha": False,
+        "pix_fmt": "yuv422p10le",
+    },
+    {
+        "id": "prores_422",
+        "label": "Apple ProRes 422",
+        "group": "Video",
+        "kind": "video",
+        "containers": [".mov"],
+        "default_ext": ".mov",
+        "prores_profile": "2",
+        "requires_even": True,
+        "supports_alpha": False,
+        "pix_fmt": "yuv422p10le",
+    },
+    {
+        "id": "prores_hq",
+        "label": "Apple ProRes 422 HQ",
+        "group": "Video",
+        "kind": "video",
+        "containers": [".mov"],
+        "default_ext": ".mov",
+        "prores_profile": "3",
+        "requires_even": True,
+        "supports_alpha": False,
+        "pix_fmt": "yuv422p10le",
+    },
+    {
+        "id": "prores_4444",
+        "label": "Apple ProRes 4444",
+        "group": "Video",
+        "kind": "video",
+        "containers": [".mov"],
+        "default_ext": ".mov",
+        "prores_profile": "4",
+        "requires_even": True,
+        "supports_alpha": True,
+        "pix_fmt": "yuv444p10le",
+        "alpha_pix_fmt": "yuva444p10le",
+    },
+    {
+        "id": "prores_4444xq",
+        "label": "Apple ProRes 4444 XQ",
+        "group": "Video",
+        "kind": "video",
+        "containers": [".mov"],
+        "default_ext": ".mov",
+        "prores_profile": "5",
+        "requires_even": True,
+        "supports_alpha": True,
+        "pix_fmt": "yuv444p10le",
+        "alpha_pix_fmt": "yuva444p10le",
+    },
+    {
+        "id": "dnxhr_lb",
+        "label": "Avid DNxHR LB",
+        "group": "Video",
+        "kind": "video",
+        "containers": [".mov", ".mxf"],
+        "default_ext": ".mov",
+        "dnx_profile": "dnxhr_lb",
+        "requires_even": True,
+        "supports_alpha": False,
+        "pix_fmt": "yuv422p",
+    },
+    {
+        "id": "dnxhr_sq",
+        "label": "Avid DNxHR SQ",
+        "group": "Video",
+        "kind": "video",
+        "containers": [".mov", ".mxf"],
+        "default_ext": ".mov",
+        "dnx_profile": "dnxhr_sq",
+        "requires_even": True,
+        "supports_alpha": False,
+        "pix_fmt": "yuv422p",
+    },
+    {
+        "id": "dnxhr_hq",
+        "label": "Avid DNxHR HQ",
+        "group": "Video",
+        "kind": "video",
+        "containers": [".mov", ".mxf"],
+        "default_ext": ".mov",
+        "dnx_profile": "dnxhr_hq",
+        "requires_even": True,
+        "supports_alpha": False,
+        "pix_fmt": "yuv422p",
+    },
+    {
+        "id": "dnxhr_hqx",
+        "label": "Avid DNxHR HQX (10-bit)",
+        "group": "Video",
+        "kind": "video",
+        "containers": [".mov", ".mxf"],
+        "default_ext": ".mov",
+        "dnx_profile": "dnxhr_hqx",
+        "requires_even": True,
+        "supports_alpha": False,
+        "pix_fmt": "yuv422p10le",
+    },
+    {
+        "id": "dnxhr_444",
+        "label": "Avid DNxHR 444 (10-bit)",
+        "group": "Video",
+        "kind": "video",
+        "containers": [".mov", ".mxf"],
+        "default_ext": ".mov",
+        "dnx_profile": "dnxhr_444",
+        "requires_even": True,
+        "supports_alpha": False,
+        "pix_fmt": "yuv444p10le",
+    },
+    # Image Sequences
+    {
+        "id": "exr_half",
+        "label": "OpenEXR 16-bit Half (Sequence)",
+        "group": "Image Sequence",
+        "kind": "sequence",
+        "containers": [".exr"],
+        "default_ext": ".exr",
+        "exr_format": "half",
+        "supports_exr_comp": True,
+        "supports_alpha": True,
+        "requires_even": False,
+        "is_linear_default": True,
+        "pix_fmt": "gbrpf32le",
+        "alpha_pix_fmt": "gbrapf32le",
+    },
+    {
+        "id": "exr_float",
+        "label": "OpenEXR 32-bit Float (Sequence)",
+        "group": "Image Sequence",
+        "kind": "sequence",
+        "containers": [".exr"],
+        "default_ext": ".exr",
+        "exr_format": "float",
+        "supports_exr_comp": True,
+        "supports_alpha": True,
+        "requires_even": False,
+        "is_linear_default": True,
+        "pix_fmt": "gbrpf32le",
+        "alpha_pix_fmt": "gbrapf32le",
+    },
+    {
+        "id": "dpx_10",
+        "label": "DPX 10-bit (Sequence)",
+        "group": "Image Sequence",
+        "kind": "sequence",
+        "containers": [".dpx"],
+        "default_ext": ".dpx",
+        "requires_even": False,
+        "supports_alpha": False,
+        "pix_fmt": "gbrp10be",
+    },
+    {
+        "id": "png_8",
+        "label": "PNG 8-bit (Sequence)",
+        "group": "Image Sequence",
+        "kind": "sequence",
+        "containers": [".png"],
+        "default_ext": ".png",
+        "requires_even": False,
+        "supports_alpha": True,
+        "pix_fmt": "rgb24",
+        "alpha_pix_fmt": "rgba",
+    },
+    {
+        "id": "png_16",
+        "label": "PNG 16-bit (Sequence)",
+        "group": "Image Sequence",
+        "kind": "sequence",
+        "containers": [".png"],
+        "default_ext": ".png",
+        "requires_even": False,
+        "supports_alpha": True,
+        "pix_fmt": "rgb48be",
+        "alpha_pix_fmt": "rgba64be",
+    },
+    {
+        "id": "tiff_16",
+        "label": "TIFF 16-bit (Sequence)",
+        "group": "Image Sequence",
+        "kind": "sequence",
+        "containers": [".tif"],
+        "default_ext": ".tif",
+        "requires_even": False,
+        "supports_alpha": False,
+        "pix_fmt": "rgb48le",
+    },
+]
+
+_CODEC_BY_ID: Dict[str, Dict[str, Any]] = {p["id"]: p for p in CODEC_PROFILES}
+
+EXR_COMPRESSIONS: List[Tuple[str, str]] = [
+    ("zip16", "ZIP16 (16-line)"),
+    ("zip1", "ZIP1 (Scanline)"),
+    ("rle", "RLE"),
+    ("none", "Uncompressed"),
+]
+
+SCALE_FIT_MODES: List[Tuple[str, str]] = [
+    ("fit_pad", "Fit / Letterbox"),
+    ("fill_crop", "Fill / Center Crop"),
+    ("fit_width", "Fit Width (Auto Height)"),
+    ("stretch", "Stretch"),
+]
+
+COMMON_CONVERTER_VARIATIONS: List[str] = [
+    "slated",
+    "qc",
+    "delivery",
+    "review_hq",
+    "proxy",
+    "dnxhr",
+    "exr",
+]
+
+
+def get_codec_profile(codec_id: str) -> Dict[str, Any]:
+    return _CODEC_BY_ID.get(str(codec_id or "").strip().lower(), _CODEC_BY_ID["h264"])
+
+
+@dataclass
+class ResolutionSpec:
+    """Output resolution and aspect-ratio scaling settings."""
+
+    mode: str = "source"  # source | percent | custom
+    width: int = 1920
+    height: int = 1080
+    percent: int = 100
+    scale_fit: str = "fit_pad"  # fit_pad | fill_crop | fit_width | stretch
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "mode": self.mode,
+            "width": int(self.width),
+            "height": int(self.height),
+            "percent": int(self.percent),
+            "scale_fit": self.scale_fit,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Optional[Dict[str, Any]]) -> "ResolutionSpec":
+        if isinstance(data, cls):
+            return data
+        if not isinstance(data, dict):
+            return cls()
+        return cls(
+            mode=str(data.get("mode") or "source"),
+            width=max(16, int(data.get("width") or 1920)),
+            height=max(16, int(data.get("height") or 1080)),
+            percent=max(10, min(400, int(data.get("percent") or 100))),
+            scale_fit=str(data.get("scale_fit") or "fit_pad"),
+        )
+
+
+def resolve_output_resolution(
+    src_w: int,
+    src_h: int,
+    res_spec: Optional[ResolutionSpec] = None,
+    require_even: bool = True,
+) -> Tuple[int, int]:
+    """Compute final integer (width, height) given source dimensions and ResolutionSpec."""
+    sw = max(2, int(src_w or 1920))
+    sh = max(2, int(src_h or 1080))
+    spec = res_spec or ResolutionSpec()
+    mode = (spec.mode or "source").lower()
+
+    if mode == "percent":
+        factor = max(0.1, float(spec.percent or 100) / 100.0)
+        w = max(2, int(round(sw * factor)))
+        h = max(2, int(round(sh * factor)))
+    elif mode in ("custom", "preset"):
+        w = max(2, int(spec.width or sw))
+        if (spec.scale_fit or "fit_pad").lower() == "fit_width":
+            h = max(2, int(round(sh * (w / float(sw)))))
+        else:
+            h = max(2, int(spec.height or sh))
+    else:
+        w, h = sw, sh
+
+    if require_even:
+        w = max(2, (w // 2) * 2)
+        h = max(2, (h // 2) * 2)
+    return w, h
+
+
+def build_scale_filter(
+    src_w: int,
+    src_h: int,
+    out_w: int,
+    out_h: int,
+    scale_fit: str = "fit_pad",
+) -> str:
+    """Return FFmpeg video scale/pad/crop filter expression targeting (out_w, out_h)."""
+    if int(src_w) == int(out_w) and int(src_h) == int(out_h):
+        return "setsar=1"
+    fit = (scale_fit or "fit_pad").lower()
+    if fit == "fit_pad":
+        return (
+            f"scale={out_w}:{out_h}:force_original_aspect_ratio=decrease:flags=lanczos,"
+            f"pad={out_w}:{out_h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1"
+        )
+    if fit == "fill_crop":
+        return (
+            f"scale={out_w}:{out_h}:force_original_aspect_ratio=increase:flags=lanczos,"
+            f"crop={out_w}:{out_h},setsar=1"
+        )
+    return f"scale={out_w}:{out_h}:flags=lanczos,setsar=1"
+
+
+@dataclass
+class ConversionSpec:
+    """Complete Media Converter settings applied to a conversion job."""
+
+    variation: str = "slated"
+    include_slate: bool = True
+    codec_id: str = "h264"
+    container: str = ".mov"
+    crf: int = 16
+    exr_compression: str = "zip16"
+    preserve_alpha: bool = False
+    color: ColorTransformSpec = field(default_factory=ColorTransformSpec)
+    resolution: ResolutionSpec = field(default_factory=ResolutionSpec)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "variation": self.variation,
+            "include_slate": bool(self.include_slate),
+            "codec_id": self.codec_id,
+            "container": self.container,
+            "crf": int(self.crf),
+            "exr_compression": self.exr_compression,
+            "preserve_alpha": bool(self.preserve_alpha),
+            "color": self.color.to_dict(),
+            "resolution": self.resolution.to_dict(),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Optional[Dict[str, Any]]) -> "ConversionSpec":
+        if isinstance(data, cls):
+            return data
+        if not isinstance(data, dict):
+            return cls()
+        return cls(
+            variation=str(data.get("variation") or "slated"),
+            include_slate=bool(data.get("include_slate", True)),
+            codec_id=str(data.get("codec_id") or "h264"),
+            container=str(data.get("container") or ".mov"),
+            crf=int(data.get("crf", 16)),
+            exr_compression=str(data.get("exr_compression") or "zip16"),
+            preserve_alpha=bool(data.get("preserve_alpha", False)),
+            color=ColorTransformSpec.from_dict(data.get("color")),
+            resolution=ResolutionSpec.from_dict(data.get("resolution")),
+        )
+
+
+def build_builtin_converter_presets(ocio_config_path: str = "") -> Dict[str, Dict[str, Any]]:
+    """Build standard VFX studio Media Converter presets using the active OCIO config defaults."""
+    ocio_info = inspect_ocio_config(ocio_config_path)
+    if ocio_info.get("available"):
+        review_color = ColorTransformSpec(
+            mode="ocio_display",
+            ocio_config_path=ocio_config_path,
+            input_colorspace="Auto",
+            display=ocio_info.get("default_display", ""),
+            view=ocio_info.get("default_view", ""),
+        ).to_dict()
+    else:
+        review_color = ColorTransformSpec(
+            mode="ffmpeg_preset",
+            ffmpeg_preset="linear_to_rec709",
+        ).to_dict()
+    passthrough_color = ColorTransformSpec(mode="none", ocio_config_path=ocio_config_path).to_dict()
+    source_res = ResolutionSpec(mode="source").to_dict()
+
+    return {
+        "QC Review (Slate + H.264)": {
+            "variation": "slated",
+            "include_slate": True,
+            "codec_id": "h264",
+            "container": ".mov",
+            "crf": 16,
+            "exr_compression": "zip16",
+            "preserve_alpha": False,
+            "color": review_color,
+            "resolution": source_res,
+        },
+        "Clean QC (H.264)": {
+            "variation": "qc",
+            "include_slate": False,
+            "codec_id": "h264",
+            "container": ".mov",
+            "crf": 16,
+            "exr_compression": "zip16",
+            "preserve_alpha": False,
+            "color": review_color,
+            "resolution": source_res,
+        },
+        "Client Delivery (ProRes 4444)": {
+            "variation": "delivery",
+            "include_slate": False,
+            "codec_id": "prores_4444",
+            "container": ".mov",
+            "crf": 16,
+            "exr_compression": "zip16",
+            "preserve_alpha": True,
+            "color": passthrough_color,
+            "resolution": source_res,
+        },
+        "ProRes 422 HQ Review": {
+            "variation": "review_hq",
+            "include_slate": True,
+            "codec_id": "prores_hq",
+            "container": ".mov",
+            "crf": 16,
+            "exr_compression": "zip16",
+            "preserve_alpha": False,
+            "color": review_color,
+            "resolution": source_res,
+        },
+        "DNxHR HQX 10-bit": {
+            "variation": "dnxhr",
+            "include_slate": False,
+            "codec_id": "dnxhr_hqx",
+            "container": ".mov",
+            "crf": 16,
+            "exr_compression": "zip16",
+            "preserve_alpha": False,
+            "color": review_color,
+            "resolution": source_res,
+        },
+        "OpenEXR 16-bit Half (ZIP16)": {
+            "variation": "exr",
+            "include_slate": False,
+            "codec_id": "exr_half",
+            "container": ".exr",
+            "crf": 16,
+            "exr_compression": "zip16",
+            "preserve_alpha": True,
+            "color": passthrough_color,
+            "resolution": source_res,
+        },
+    }
 
 
 class SlateDeliveryTool(BaseToolPlugin):
@@ -661,20 +1174,44 @@ class SlateDeliveryTool(BaseToolPlugin):
         }
 
     # ------------------------------------------------------------------
-    # Frame 1001 Thumbnail & Preview Slate Generation
+    # Frame 1001 Thumbnail & Color-Managed Preview Slate Generation
     # ------------------------------------------------------------------
-    def extract_first_frame_png(self, clip_info: Dict, output_png: str) -> str:
-        """Extracts Frame 1001 from either an image sequence or movie file as an 8-bit PNG."""
+    def extract_first_frame_png(
+        self,
+        clip_info: Dict,
+        output_png: str,
+        color_spec: Optional[ColorTransformSpec] = None,
+        res_spec: Optional[ResolutionSpec] = None,
+    ) -> str:
+        """
+        Extracts Frame 1001 from an image sequence or movie as an 8-bit PNG,
+        optionally applying the active Color Space Transform and Target Resolution so
+        Frame 1000 Slate thumbnails match the converted output color accurately.
+        """
         first_src = clip_info.get("first_frame_file") or clip_info.get("source_path", "")
+        src_ext = str(clip_info.get("ext") or os.path.splitext(first_src)[1]).lower()
 
-        cmd = [
-            self.get_ffmpeg(),
-            "-y",
-            "-i", first_src,
-            "-frames:v", "1",
-            "-q:v", "2",
-            output_png,
-        ]
+        vf_parts: List[str] = []
+        if color_spec is not None and (color_spec.mode or "none").lower() != "none":
+            c_filters, _nclc, _lbl = build_ffmpeg_color_filters(
+                color_spec,
+                source_ext=src_ext,
+                output_is_linear=False,
+                lut_size=33,
+            )
+            vf_parts.extend(c_filters)
+
+        if res_spec is not None and (res_spec.mode or "source").lower() != "source":
+            src_w = int(clip_info.get("width", 1920))
+            src_h = int(clip_info.get("height", 1080))
+            out_w, out_h = resolve_output_resolution(src_w, src_h, res_spec, require_even=True)
+            vf_parts.append(build_scale_filter(src_w, src_h, out_w, out_h, res_spec.scale_fit))
+
+        cmd = [self.get_ffmpeg(), "-y", "-i", first_src]
+        if vf_parts:
+            cmd.extend(["-vf", ",".join(vf_parts)])
+        cmd.extend(["-frames:v", "1", "-q:v", "2", output_png])
+
         proc = subprocess.run(
             cmd,
             stdout=subprocess.PIPE,
@@ -686,79 +1223,321 @@ class SlateDeliveryTool(BaseToolPlugin):
             raise RuntimeError(f"Failed to extract thumbnail frame:\n{proc.stderr}")
         return output_png
 
-    def generate_slate_preview_png(self, clip_info: Dict, output_slate_png: str) -> str:
-        """Generates a preview PNG of Frame 1000 Slate for the given clip_info dict."""
+    def generate_slate_preview_png(
+        self,
+        clip_info: Dict,
+        output_slate_png: str,
+        color_spec: Optional[ColorTransformSpec] = None,
+        res_spec: Optional[ResolutionSpec] = None,
+    ) -> str:
+        """Generates a color-managed preview PNG of Frame 1000 Slate at target resolution."""
+        src_w = int(clip_info.get("width", 1920))
+        src_h = int(clip_info.get("height", 1080))
+        out_w, out_h = resolve_output_resolution(src_w, src_h, res_spec, require_even=True)
+        resolved_color_label = clip_info.get("color_space", "Rec.709 / 2.4")
+        if color_spec is not None and (color_spec.mode or "none").lower() != "none":
+            resolved_color_label = color_spec.resolve_display_label(resolved_color_label)
+
         with tempfile.TemporaryDirectory(prefix="vfx_slate_prev_") as tmpdir:
             frame1_png = os.path.join(tmpdir, "frame_1001.png")
-            self.extract_first_frame_png(clip_info, frame1_png)
+            self.extract_first_frame_png(
+                clip_info,
+                frame1_png,
+                color_spec=color_spec,
+                res_spec=res_spec,
+            )
             slate_meta = {
                 "shot_id": clip_info.get("shot_id", "SHOT_0010"),
                 "version": clip_info.get("version", "V001"),
                 "date": clip_info.get("date", ""),
                 "frames": clip_info.get("frames_display", "1001 - 1001 (1)"),
-                "resolution": clip_info.get("resolution", "1920x1080"),
+                "resolution": f"{out_w}x{out_h}",
                 "fps": clip_info.get("fps_display", "24 fps"),
-                "color_space": clip_info.get("color_space", "Rec.709 / 2.4"),
+                "color_space": resolved_color_label,
             }
             settings = load_user_settings()
             return render_slate_image(
                 first_frame_image_path=frame1_png,
                 output_slate_png=output_slate_png,
                 metadata=slate_meta,
-                width=int(clip_info.get("width", 1920)),
-                height=int(clip_info.get("height", 1080)),
+                width=out_w,
+                height=out_h,
                 logo_path=clip_info.get("logo_path", None),
                 studio_name=str(clip_info.get("studio_name", settings.get("studio_name", "")) or ""),
                 disclaimer=clip_info.get("disclaimer", settings.get("slate_disclaimer", DEFAULT_SLATE_DISCLAIMER)),
             )
 
     # ------------------------------------------------------------------
-    # Full QuickTime Encoding (QT Review H.264 & QT Delivery ProRes 4444)
+    # Nested Media Variation Target Resolution & Complete Media Conversion
     # ------------------------------------------------------------------
-    def export_clip_qt(
+    @staticmethod
+    def resolve_variation_output_dir(
+        project: Any,
+        clip_info: Dict[str, Any],
+        variation: str,
+    ) -> str:
+        """
+        Resolve `<vfx_root>/<SEQ>/<SHOT>/<cat>/<ident>/<source_ver>/<variation>/`.
+        Falls back to `<source_parent>/<variation>/` when no project or shot ID is available.
+        """
+        var_clean = sanitize_path_token(variation) or "converted"
+        shot_id = str(clip_info.get("shot_id") or "").strip()
+        category = "assets" if str(clip_info.get("category") or "media").lower() == "assets" else "media"
+        ident = sanitize_path_token(str(clip_info.get("identifier") or "comp")) or "comp"
+        src_ver = normalize_version_str(
+            str(clip_info.get("source_version") or clip_info.get("stem_version") or clip_info.get("version") or "v0001")
+        )
+
+        if project and getattr(project, "vfx_root", "") and shot_id:
+            seq, shot = split_shot_id(shot_id)
+            seq = sanitize_path_token(seq)
+            shot = sanitize_path_token(shot)
+            if seq and shot:
+                return os.path.normpath(
+                    os.path.join(project.vfx_root, seq, shot, category, ident, src_ver, var_clean)
+                )
+
+        src_path = str(clip_info.get("source_path") or clip_info.get("first_frame_file") or "")
+        parent = src_path if (src_path and os.path.isdir(src_path)) else os.path.dirname(src_path)
+        base = parent if (parent and os.path.isdir(parent)) else os.path.expanduser("~")
+        return os.path.normpath(os.path.join(base, var_clean))
+
+    @staticmethod
+    def _clean_variation_dir_files(target_dir: str, src_dir: str) -> None:
+        """Remove stale direct media files in `target_dir` before overwrite (preserves media.meta.json & subdirs)."""
+        if not target_dir or not os.path.isdir(target_dir):
+            return
+        try:
+            if src_dir and os.path.isdir(src_dir) and os.path.samefile(target_dir, src_dir):
+                return
+        except OSError:
+            pass
+        try:
+            with os.scandir(target_dir) as it:
+                for entry in it:
+                    if entry.name.lower() == MEDIA_META_FILENAME.lower():
+                        continue
+                    try:
+                        if entry.is_file():
+                            os.remove(entry.path)
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+
+    @staticmethod
+    def _build_codec_ffmpeg_args(
+        profile: Dict[str, Any],
+        container: str,
+        spec: ConversionSpec,
+        nclc_tags: Dict[str, str],
+        has_audio: bool,
+    ) -> Tuple[List[str], str]:
+        """Returns (ffmpeg_codec_args, concat_pix_fmt)."""
+        cid = profile["id"]
+        kind = profile["kind"]
+        use_alpha = bool(spec.preserve_alpha and profile.get("supports_alpha"))
+        pix_fmt = profile.get("alpha_pix_fmt", profile["pix_fmt"]) if use_alpha else profile["pix_fmt"]
+        args: List[str] = []
+
+        if kind == "sequence":
+            if cid in ("exr_half", "exr_float"):
+                comp = spec.exr_compression if spec.exr_compression in ("none", "rle", "zip1", "zip16") else "zip16"
+                args.extend([
+                    "-c:v", "exr",
+                    "-compression", comp,
+                    "-format", profile["exr_format"],
+                    "-pix_fmt", pix_fmt,
+                ])
+                return args, pix_fmt
+            if cid == "dpx_10":
+                args.extend(["-c:v", "dpx", "-pix_fmt", pix_fmt])
+                return args, pix_fmt
+            if cid in ("png_8", "png_16"):
+                args.extend(["-c:v", "png", "-pix_fmt", pix_fmt])
+                return args, pix_fmt
+            if cid == "tiff_16":
+                args.extend(["-c:v", "tiff", "-pix_fmt", pix_fmt])
+                return args, pix_fmt
+
+        # Video codecs
+        if cid == "h264":
+            args.extend([
+                "-c:v", "libx264",
+                "-crf", str(max(0, min(51, int(spec.crf)))),
+                "-preset", "fast",
+                "-pix_fmt", pix_fmt,
+            ])
+            if has_audio:
+                args.extend(["-c:a", "aac", "-b:a", "192k"])
+            concat_fmt = "yuv444p10le"
+        elif cid == "h265":
+            args.extend([
+                "-c:v", "libx265",
+                "-crf", str(max(0, min(51, int(spec.crf)))),
+                "-preset", "fast",
+                "-tag:v", "hvc1",
+                "-pix_fmt", pix_fmt,
+            ])
+            if has_audio:
+                args.extend(["-c:a", "aac", "-b:a", "192k"])
+            concat_fmt = "yuv444p10le"
+        elif "prores_profile" in profile:
+            args.extend([
+                "-c:v", "prores_ks",
+                "-profile:v", str(profile["prores_profile"]),
+                "-vendor", "apl0",
+                "-pix_fmt", pix_fmt,
+            ])
+            if profile["prores_profile"] in ("4", "5"):
+                args.extend(["-bits_per_mb", "8000"])
+            if has_audio:
+                args.extend(["-c:a", "pcm_s24le"])
+            concat_fmt = pix_fmt if use_alpha else "yuv444p10le"
+        elif "dnx_profile" in profile:
+            args.extend([
+                "-c:v", "dnxhd",
+                "-profile:v", str(profile["dnx_profile"]),
+                "-pix_fmt", pix_fmt,
+            ])
+            if has_audio:
+                args.extend(["-c:a", "pcm_s24le"])
+            concat_fmt = "yuv444p10le"
+        else:
+            args.extend(["-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p"])
+            concat_fmt = "yuv444p10le"
+
+        for tag_k in ("color_primaries", "color_trc", "colorspace"):
+            if nclc_tags.get(tag_k):
+                args.extend([f"-{tag_k}", nclc_tags[tag_k]])
+        if nclc_tags:
+            args.extend(["-color_range", "tv"])
+        if container.lower() in (".mov", ".mp4"):
+            args.extend(["-movflags", "+faststart"])
+
+        return args, concat_fmt
+
+    def convert_clip(
         self,
-        clip_info: Dict,
-        output_path: str,
-        mode: str = "qt_review",
-        include_slate: bool = True,
-        crf: int = 16,
+        clip_info: Dict[str, Any],
+        output_dir: str,
+        output_stem: str,
+        spec: ConversionSpec,
+        project: Any = None,
+        repo: Optional[ProjectRepository] = None,
+        write_metadata: bool = True,
+        generate_thumb: bool = True,
+        clean_target_dir: bool = True,
         cancel_check: Optional[Callable[[], bool]] = None,
         progress_callback: Optional[Callable[[int, int, str], None]] = None,
-    ) -> Tuple[bool, str]:
-        r"""
-        Encodes a single clip (either Image Sequence or Movie) to QuickTime:
-        - `mode="qt_review"`: H.264 (`libx264 -crf 16 -pix_fmt yuv420p`), default `include_slate=True` (Frame 1000 Slate + Frames 1001..N).
-        - `mode="qt_delivery"`: Apple ProRes 4444 (`prores_ks -profile:v 4 -vendor apl0 -pix_fmt yuva444p10le`), default `include_slate=False`.
+    ) -> Tuple[bool, str, str]:
+        """
+        Complete Media Converter execution for a single clip (Movie or Image Sequence).
+        Supports optional Frame 1000 Slate, OCIO/LUT/FFmpeg Color Space Transform,
+        all Video & Image Sequence Codecs, Resolution & Scaling, Dropbox-safe media.meta.json,
+        and automatic thumbnail generation.
+
+        Returns (ok, output_path_or_error, target_dir).
         """
         if cancel_check and cancel_check():
-            return False, "Cancelled"
+            return False, "Cancelled", output_dir
 
         ffmpeg_exe = self.get_ffmpeg()
-        is_seq = bool(clip_info.get("is_sequence", False))
-        width = int(clip_info.get("width", 1920))
-        height = int(clip_info.get("height", 1080))
-        fps_float = float(clip_info.get("fps_float", 24.0))
-        fps_rational = str(clip_info.get("fps_rational", "24/1"))
-        start_frame = int(clip_info.get("start_frame", 1001))
-        has_audio = bool(clip_info.get("has_audio", False)) and not is_seq
+        profile = get_codec_profile(spec.codec_id)
+        is_out_seq = profile["kind"] == "sequence"
+        ext = spec.container if spec.container in profile["containers"] else profile["default_ext"]
+
+        is_in_seq = bool(clip_info.get("is_sequence", False))
+        src_w = int(clip_info.get("width", 1920))
+        src_h = int(clip_info.get("height", 1080))
+        src_ext = str(clip_info.get("ext") or "").lower()
+        out_w, out_h = resolve_output_resolution(
+            src_w, src_h, spec.resolution, require_even=bool(profile.get("requires_even", True))
+        )
+        fps_float = float(clip_info.get("fps_float", 24.0) or 24.0)
+        fps_rational = str(clip_info.get("fps_rational", "24/1") or "24/1")
+        start_frame = int(clip_info.get("start_frame", 1001) or 1001)
+        has_audio = bool(clip_info.get("has_audio", False)) and not is_in_seq and not is_out_seq
+        include_slate = bool(spec.include_slate)
         base_frames = int(clip_info.get("frame_count", 0) or 0)
         total_frames = max(0, base_frames + (1 if include_slate and base_frames > 0 else 0))
 
-        # Timecode starts at 1000 if 1-frame slate is prepended, otherwise start_frame (1001)
+        clean_stem = sanitize_filename_stem(output_stem, ext=ext) or "output_clip"
+        norm_out_dir = os.path.normpath(output_dir)
+        os.makedirs(norm_out_dir, exist_ok=True)
+
+        src_path = str(clip_info.get("source_path") or clip_info.get("first_frame_file") or "")
+        src_dir = src_path if os.path.isdir(src_path) else os.path.dirname(src_path)
+        if clean_target_dir:
+            self._clean_variation_dir_files(norm_out_dir, src_dir)
+
+        if is_out_seq:
+            out_target = os.path.join(norm_out_dir, f"{clean_stem}.%04d{ext}")
+            delivery_display = f"{clean_stem}.####{ext}"
+        else:
+            out_target = os.path.join(norm_out_dir, f"{clean_stem}{ext}")
+            delivery_display = f"{clean_stem}{ext}"
+
         tc_start_frame = (start_frame - 1) if include_slate else start_frame
         tc_str = frame_to_smpte_timecode(tc_start_frame, fps_float)
 
-        with tempfile.TemporaryDirectory(prefix="vfx_qt_export_") as tmpdir:
+        # Build Color Space Transform filter chain + accurate NCLC color tags
+        use_alpha = bool(spec.preserve_alpha and profile.get("supports_alpha"))
+        color_filters, nclc_tags, resolved_color_label = build_ffmpeg_color_filters(
+            spec.color,
+            source_ext=src_ext,
+            output_is_linear=bool(profile.get("is_linear_default", False)),
+            preserve_alpha=use_alpha,
+        )
+        scale_filter = build_scale_filter(src_w, src_h, out_w, out_h, spec.resolution.scale_fit)
+        codec_args, concat_fmt = self._build_codec_ffmpeg_args(
+            profile=profile,
+            container=ext,
+            spec=spec,
+            nclc_tags=nclc_tags,
+            has_audio=has_audio,
+        )
+
+        # For video codecs with known NCLC tags, enforce accurate RGB->YUV matrix & frame color metadata
+        out_matrix = ""
+        setparams_filter = ""
+        if not is_out_seq and nclc_tags:
+            cs_tag = nclc_tags.get("colorspace", "")
+            if cs_tag == "bt2020nc":
+                out_matrix = "bt2020"
+            elif cs_tag:
+                out_matrix = cs_tag
+            sp_parts = []
+            if nclc_tags.get("color_primaries"):
+                sp_parts.append(f"color_primaries={nclc_tags['color_primaries']}")
+            if nclc_tags.get("color_trc"):
+                sp_parts.append(f"color_trc={nclc_tags['color_trc']}")
+            if cs_tag:
+                sp_parts.append(f"colorspace={cs_tag}")
+            sp_parts.append("range=tv")
+            setparams_filter = "setparams=" + ":".join(sp_parts)
+
+        # Main clip filter chain: Color Space Transform -> Resolution/Scale
+        main_chain_parts = list(color_filters)
+        if scale_filter:
+            main_chain_parts.append(scale_filter)
+
+        with tempfile.TemporaryDirectory(prefix="vfx_convert_") as tmpdir:
             cmd = [ffmpeg_exe, "-y", "-nostats", "-progress", "pipe:1"]
 
-            # Input 0: Optional 1-frame Slate PNG
+            # Input 0: Optional color-managed Frame 1000 Slate PNG at target output resolution
             if include_slate:
                 if progress_callback:
                     progress_callback(0, total_frames, "Rendering slate...")
                 slate_png = os.path.join(tmpdir, "slate_1000.png")
-                self.generate_slate_preview_png(clip_info, slate_png)
+                self.generate_slate_preview_png(
+                    clip_info,
+                    slate_png,
+                    color_spec=spec.color,
+                    res_spec=spec.resolution,
+                )
                 if cancel_check and cancel_check():
-                    return False, "Cancelled"
+                    return False, "Cancelled", norm_out_dir
                 cmd.extend([
                     "-loop", "1",
                     "-framerate", fps_rational,
@@ -766,8 +1545,8 @@ class SlateDeliveryTool(BaseToolPlugin):
                     "-i", slate_png,
                 ])
 
-            # Input 1 (or 0): Main clip source (Image Sequence or Movie)
-            if is_seq:
+            # Main Input: Image Sequence or Movie
+            if is_in_seq:
                 cmd.extend([
                     "-framerate", fps_rational,
                     "-start_number", str(start_frame),
@@ -776,66 +1555,63 @@ class SlateDeliveryTool(BaseToolPlugin):
             else:
                 cmd.extend(["-i", clip_info["source_path"]])
 
-            # Filter graph
             if include_slate:
+                main_tail = []
+                if out_matrix:
+                    main_tail.append(f"scale=out_color_matrix={out_matrix}:out_range=tv")
+                main_tail.extend([f"fps={fps_rational}", f"format={concat_fmt}"])
+                if setparams_filter:
+                    main_tail.append(setparams_filter)
+                main_vf = ",".join(main_chain_parts + main_tail)
+
+                slate_scale = (
+                    f"scale={out_w}:{out_h}:out_color_matrix={out_matrix}:out_range=tv"
+                    if out_matrix
+                    else f"scale={out_w}:{out_h}"
+                )
+                slate_parts = [slate_scale, "setsar=1", f"fps={fps_rational}", f"format={concat_fmt}"]
+                if setparams_filter:
+                    slate_parts.append(setparams_filter)
+                slate_vf = ",".join(slate_parts)
+
+                concat_post = f",{setparams_filter}" if setparams_filter else ""
                 if has_audio:
                     delay_ms = int(round(1000.0 / fps_float))
                     filter_complex = (
-                        f"[0:v]scale={width}:{height},setsar=1,fps={fps_rational},format=yuv444p10le[slate];"
-                        f"[1:v]scale={width}:{height},setsar=1,fps={fps_rational},format=yuv444p10le[main];"
-                        f"[slate][main]concat=n=2:v=1:a=0[outv];"
+                        f"[0:v]{slate_vf}[slate];"
+                        f"[1:v]{main_vf}[main];"
+                        f"[slate][main]concat=n=2:v=1:a=0{concat_post}[outv];"
                         f"[1:a]aformat=channel_layouts=stereo,adelay={delay_ms}:all=1[outa]"
                     )
                     cmd.extend(["-filter_complex", filter_complex, "-map", "[outv]", "-map", "[outa]"])
                 else:
                     filter_complex = (
-                        f"[0:v]scale={width}:{height},setsar=1,fps={fps_rational},format=yuv444p10le[slate];"
-                        f"[1:v]scale={width}:{height},setsar=1,fps={fps_rational},format=yuv444p10le[main];"
-                        f"[slate][main]concat=n=2:v=1:a=0[outv]"
+                        f"[0:v]{slate_vf}[slate];"
+                        f"[1:v]{main_vf}[main];"
+                        f"[slate][main]concat=n=2:v=1:a=0{concat_post}[outv]"
                     )
                     cmd.extend(["-filter_complex", filter_complex, "-map", "[outv]"])
             else:
-                # No slate prepended
-                cmd.extend(["-vf", f"scale={width}:{height},setsar=1,fps={fps_rational}"])
+                if not is_out_seq:
+                    if out_matrix:
+                        main_chain_parts.append(f"scale=out_color_matrix={out_matrix}:out_range=tv")
+                    main_chain_parts.append(f"fps={fps_rational}")
+                    if setparams_filter:
+                        main_chain_parts.append(setparams_filter)
+                if main_chain_parts:
+                    cmd.extend(["-vf", ",".join(main_chain_parts)])
 
-            # Codec settings
-            if mode == "qt_delivery":
-                # Apple ProRes 4444
-                cmd.extend([
-                    "-c:v", "prores_ks",
-                    "-profile:v", "4",
-                    "-vendor", "apl0",
-                    "-bits_per_mb", "8000",
-                    "-pix_fmt", "yuva444p10le",
-                ])
-                if has_audio:
-                    cmd.extend(["-c:a", "pcm_s24le"])
+            cmd.extend(codec_args)
+
+            if is_out_seq:
+                cmd.extend(["-start_number", str(tc_start_frame)])
             else:
-                # H.264 QT Review (ensure even dimensions for yuv420p)
-                cmd.extend([
-                    "-c:v", "libx264",
-                    "-crf", str(crf),
-                    "-preset", "fast",
-                    "-pix_fmt", "yuv420p",
-                    "-color_primaries", "bt709",
-                    "-color_trc", "bt709",
-                    "-colorspace", "bt709",
-                ])
-                if has_audio:
-                    cmd.extend(["-c:a", "aac", "-b:a", "192k"])
+                cmd.extend(["-timecode", tc_str])
 
-            cmd.extend([
-                "-timecode", tc_str,
-                "-movflags", "+faststart",
-                output_path,
-            ])
+            cmd.append(out_target)
 
             if progress_callback:
-                progress_callback(0, total_frames, "Encoding...")
-
-            out_dir = os.path.dirname(os.path.abspath(output_path))
-            if out_dir:
-                os.makedirs(out_dir, exist_ok=True)
+                progress_callback(0, total_frames, "Converting...")
 
             proc = subprocess.Popen(
                 cmd,
@@ -869,9 +1645,9 @@ class SlateDeliveryTool(BaseToolPlugin):
                                 done_f = int(val)
                                 if total_frames > 0:
                                     pct = min(99, int(round((done_f / total_frames) * 100)))
-                                    progress_callback(done_f, total_frames, f"Encoding {pct}% ({done_f}/{total_frames})")
+                                    progress_callback(done_f, total_frames, f"Converting {pct}% ({done_f}/{total_frames})")
                                 else:
-                                    progress_callback(done_f, 0, f"Encoding frame {done_f}...")
+                                    progress_callback(done_f, 0, f"Converting frame {done_f}...")
                 except Exception:
                     pass
 
@@ -900,21 +1676,116 @@ class SlateDeliveryTool(BaseToolPlugin):
             t_out.join(timeout=2.0)
 
             if cancelled:
-                try:
-                    if os.path.isfile(output_path):
-                        os.remove(output_path)
-                except OSError:
-                    pass
-                return False, "Cancelled"
+                if not is_out_seq and os.path.isfile(out_target):
+                    try:
+                        os.remove(out_target)
+                    except OSError:
+                        pass
+                return False, "Cancelled", norm_out_dir
 
             if proc.returncode != 0:
-                err_text = "".join(stderr_chunks)[-800:]
-                return False, f"FFmpeg exited with code {proc.returncode}:\n{err_text}"
+                err_text = "".join(stderr_chunks)[-900:]
+                return False, f"FFmpeg exited with code {proc.returncode}:\n{err_text}", norm_out_dir
 
-            if progress_callback:
-                progress_callback(total_frames, total_frames, "Done")
+        # Write Dropbox-safe sidecar media.meta.json (zero machine-specific paths)
+        var_clean = sanitize_path_token(spec.variation)
+        shot_id = str(clip_info.get("shot_id") or "").strip()
+        category = "assets" if str(clip_info.get("category") or "media").lower() == "assets" else "media"
+        ident = sanitize_path_token(str(clip_info.get("identifier") or "comp")) or "comp"
+        src_ver = normalize_version_str(
+            str(clip_info.get("source_version") or clip_info.get("stem_version") or clip_info.get("version") or "v0001")
+        )
+        client_ver_raw = str(clip_info.get("client_version") or "").strip()
+        client_ver = normalize_version_str(client_ver_raw) if client_ver_raw else ""
 
-        return True, output_path
+        storage_repo = repo or ProjectRepository()
+        if write_metadata:
+            settings = load_user_settings()
+            orig_disp = os.path.basename(clip_info.get("sequence_pattern") or clip_info.get("source_path") or "")
+            meta_payload: Dict[str, Any] = {
+                "shot_id": shot_id,
+                "category": category,
+                "identifier": ident,
+                "version": src_ver,
+                "variation": var_clean,
+                "source_version": src_ver,
+                "client_version": client_ver,
+                "delivery_name": delivery_display,
+                "original_name": orig_disp,
+                "codec": profile["label"],
+                "color_space": resolved_color_label,
+                "resolution": f"{out_w}x{out_h}",
+                "fps": round(fps_float, 3),
+                "include_slate": include_slate,
+                "artist": str(settings.get("artist_name") or get_default_artist_name()).strip(),
+            }
+            if clip_info.get("notes"):
+                meta_payload["notes"] = str(clip_info["notes"]).strip()
+            storage_repo.update_media_metadata(norm_out_dir, **meta_payload)
+
+        # Immediately generate media thumbnail for the newly created variation
+        if generate_thumb and project is not None:
+            try:
+                inspected = storage_repo.inspect_media_folder(norm_out_dir)
+                if inspected and inspected.get("is_playable"):
+                    v_dir = os.path.dirname(norm_out_dir) if var_clean else norm_out_dir
+                    media_rec = {
+                        "shot_id": shot_id,
+                        "category": category,
+                        "identifier": ident,
+                        "version": src_ver,
+                        "variation": var_clean,
+                        "version_dir": os.path.normpath(v_dir),
+                        "folder_path": norm_out_dir,
+                        **inspected,
+                    }
+                    generate_media_thumbnail(project, media_rec, force=True)
+            except Exception as e:
+                print(f"Warning generating variation thumbnail: {e}")
+
+        if progress_callback:
+            progress_callback(total_frames, total_frames, "Done")
+
+        return True, out_target, norm_out_dir
+
+    # ------------------------------------------------------------------
+    # Backwards-Compatible QuickTime Encoding Wrapper
+    # ------------------------------------------------------------------
+    def export_clip_qt(
+        self,
+        clip_info: Dict,
+        output_path: str,
+        mode: str = "qt_review",
+        include_slate: bool = True,
+        crf: int = 16,
+        cancel_check: Optional[Callable[[], bool]] = None,
+        progress_callback: Optional[Callable[[int, int, str], None]] = None,
+    ) -> Tuple[bool, str]:
+        """Backwards-compatible wrapper around `convert_clip()` for legacy callers."""
+        out_dir = os.path.dirname(os.path.abspath(output_path))
+        stem, ext = os.path.splitext(os.path.basename(output_path))
+        spec = ConversionSpec(
+            variation="delivery" if mode == "qt_delivery" else "slated",
+            include_slate=include_slate,
+            codec_id="prores_4444" if mode == "qt_delivery" else "h264",
+            container=ext.lower() or ".mov",
+            crf=crf,
+            preserve_alpha=(mode == "qt_delivery"),
+            color=ColorTransformSpec(mode="none"),
+            resolution=ResolutionSpec(mode="source"),
+        )
+        ok, res, _ = self.convert_clip(
+            clip_info=clip_info,
+            output_dir=out_dir,
+            output_stem=stem,
+            spec=spec,
+            write_metadata=False,
+            generate_thumb=False,
+            clean_target_dir=False,
+            cancel_check=cancel_check,
+            progress_callback=progress_callback,
+        )
+        return ok, res
 
     def get_default_export_dir(
         self,

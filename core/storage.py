@@ -44,6 +44,9 @@ _VALID_MEDIA_ASSET_EXTS = frozenset(MEDIA_EXTENSIONS) | frozenset(ASSET_3D_EXTEN
 _SEQUENCE_EXTS = frozenset(SEQUENCE_EXTENSIONS)
 _MEDIA_EXTS = frozenset(MEDIA_EXTENSIONS)
 _IS_WIN32 = sys.platform == "win32"
+MEDIA_META_FILENAME = "media.meta.json"
+MEDIA_META_SCHEMA_VERSION = 1
+_FORBIDDEN_MEDIA_META_KEYS = frozenset({"source_path", "source_dir", "local_path", "abs_path"})
 
 
 def _is_ignored_scene_file(fname: str) -> bool:
@@ -107,9 +110,9 @@ class ProjectRepository:
         categories: Tuple[str, ...] = ("media", "assets"),
     ) -> Tuple[Any, ...]:
         """
-        Cheap directory signature for <shot>/media and/or <shot>/assets plus their immediate
-        identifier subdirectories. On Windows, os.scandir() fetches mtimes in a single
-        directory read with zero extra stat syscalls.
+        Cheap directory signature for <shot>/media and/or <shot>/assets covering identifiers,
+        version directories, and child variation directories. On Windows, os.scandir() fetches
+        mtimes in a single directory read with zero extra stat syscalls.
         """
         sig: List[Any] = []
         for cat_name in categories:
@@ -120,15 +123,47 @@ class ProjectRepository:
             except OSError:
                 sig.append((cat_name, 0))
                 continue
-            id_sigs: List[Tuple[str, int]] = []
+            id_sigs: List[Any] = []
             try:
                 with os.scandir(cat_root) as it:
                     for entry in it:
                         try:
-                            if entry.is_dir():
-                                id_sigs.append((entry.name, entry.stat().st_mtime_ns))
+                            if not entry.is_dir():
+                                continue
+                            id_mtime = entry.stat().st_mtime_ns
                         except OSError:
                             continue
+                        ver_sigs: List[Any] = []
+                        try:
+                            with os.scandir(entry.path) as v_it:
+                                for ve in v_it:
+                                    if not _VERSION_DIR_RE.match(ve.name):
+                                        continue
+                                    try:
+                                        if not ve.is_dir():
+                                            continue
+                                        v_mtime = ve.stat().st_mtime_ns
+                                    except OSError:
+                                        continue
+                                    var_sigs: List[Tuple[str, int]] = []
+                                    try:
+                                        with os.scandir(ve.path) as var_it:
+                                            for sub in var_it:
+                                                if sub.name.startswith(".") or sub.name.startswith("_"):
+                                                    continue
+                                                try:
+                                                    if sub.is_dir():
+                                                        var_sigs.append((sub.name, sub.stat().st_mtime_ns))
+                                                except OSError:
+                                                    continue
+                                    except OSError:
+                                        pass
+                                    var_sigs.sort()
+                                    ver_sigs.append((ve.name, v_mtime, tuple(var_sigs)))
+                        except OSError:
+                            pass
+                        ver_sigs.sort()
+                        id_sigs.append((entry.name, id_mtime, tuple(ver_sigs)))
             except OSError:
                 pass
             id_sigs.sort()
@@ -211,6 +246,8 @@ class ProjectRepository:
         start_frame: int = DEFAULT_START_FRAME,
         handles: int = DEFAULT_HANDLES,
         departments: Optional[List[Dict[str, str]]] = None,
+        preserve_existing: bool = False,
+        save_project: bool = True,
     ) -> Tuple[bool, str]:
         """Registers or updates a shot in Project; shot directories are created lazily when media, assets, or scene files are written."""
         if not project.root_dir:
@@ -231,10 +268,11 @@ class ProjectRepository:
                         handles=str(handles),
                     )
                 )
-            else:
+            elif not preserve_existing:
                 existing.start_frame = start_frame
                 existing.handles = str(handles)
-            self.save(project)
+            if save_project:
+                self.save(project)
             return True, f"Shot '{norm_id}' ready at {shot_dir}"
         except Exception as e:
             return False, f"Failed creating shot {norm_id}: {e}"
@@ -753,20 +791,88 @@ class ProjectRepository:
         shot_id: str,
         category: str,
         identifier: str,
+        variation: str = "",
     ) -> str:
         shot_dir = self.get_shot_dir(project, shot_id)
         cat_folder = "assets" if category == "assets" else "media"
         base_dir = os.path.join(shot_dir, cat_folder, identifier)
+        var_clean = (variation or "").strip()
 
         if not os.path.isdir(base_dir):
             return "v0001"
         max_v = 0
         for entry in os.listdir(base_dir):
-            if os.path.isdir(os.path.join(base_dir, entry)):
-                m = re.match(r"^v(\d+)$", entry, re.IGNORECASE)
-                if m:
+            v_path = os.path.join(base_dir, entry)
+            if not os.path.isdir(v_path):
+                continue
+            m = re.match(r"^v(\d+)$", entry, re.IGNORECASE)
+            if not m:
+                continue
+            if var_clean:
+                if os.path.isdir(os.path.join(v_path, var_clean)):
                     max_v = max(max_v, int(m.group(1)))
+            else:
+                max_v = max(max_v, int(m.group(1)))
         return f"v{max_v + 1:04d}"
+
+    @staticmethod
+    def read_media_metadata(folder_path: str) -> Dict[str, Any]:
+        """Reads portable sidecar `media.meta.json` inside a media version or variation folder."""
+        if not folder_path:
+            return {}
+        meta_path = os.path.join(folder_path, MEDIA_META_FILENAME)
+        if not os.path.isfile(meta_path):
+            return {}
+        try:
+            with open(meta_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    @staticmethod
+    def write_media_metadata(folder_path: str, payload: Dict[str, Any]) -> str:
+        """
+        Atomically writes Dropbox-safe sidecar `media.meta.json` inside `folder_path`.
+        Strips machine-specific absolute path keys so synced projects stay OS-independent.
+        """
+        if not folder_path:
+            return ""
+        os.makedirs(folder_path, exist_ok=True)
+        meta_path = os.path.normpath(os.path.join(folder_path, MEDIA_META_FILENAME))
+        clean_payload: Dict[str, Any] = {"schema_version": MEDIA_META_SCHEMA_VERSION}
+        for k, v in (payload or {}).items():
+            if k in _FORBIDDEN_MEDIA_META_KEYS:
+                continue
+            clean_payload[k] = v
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        if not clean_payload.get("created_at"):
+            clean_payload["created_at"] = now_str
+        clean_payload["updated_at"] = now_str
+        tmp_path = f"{meta_path}.tmp.{os.getpid()}.{threading.get_ident()}"
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(clean_payload, f, indent=2)
+            os.replace(tmp_path, meta_path)
+        except Exception as e:
+            print(f"Warning writing media metadata ({meta_path}): {e}")
+            if os.path.isfile(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+        return meta_path
+
+    def update_media_metadata(self, folder_path: str, **updates: Any) -> str:
+        """Merges updates into `media.meta.json` inside `folder_path`, preserving existing fields."""
+        if not folder_path:
+            return ""
+        payload = self.read_media_metadata(folder_path)
+        for k, v in updates.items():
+            if k in _FORBIDDEN_MEDIA_META_KEYS or v is None:
+                continue
+            payload[k] = v
+        return self.write_media_metadata(folder_path, payload)
 
     def scan_all_shot_media(
         self,
@@ -776,7 +882,7 @@ class ProjectRepository:
         categories: Tuple[str, ...] = ("media", "assets"),
         check_thumbs: bool = True,
     ) -> List[MediaItem]:
-        """Scans media/<identifier>/<version>/ and/or assets/<identifier>/<version>/ for a shot."""
+        """Scans media/<identifier>/<version>/[variation/] and/or assets/<identifier>/<version>/[variation/] for a shot."""
         items: List[MediaItem] = []
         if not project.root_dir or not shot_id:
             return items
@@ -794,12 +900,13 @@ class ProjectRepository:
             with self._media_cache_lock:
                 cached = self._media_cache.get(cache_key)
                 if cached is not None and cached[0] == sig:
-                    # Sync mutable persisted color/notes & return shallow list copy
                     cached_items = cached[1]
                     for m in cached_items:
                         persisted = project.get_media_meta(m.media_key)
-                        m.color = persisted.get("color", "")
-                        m.notes = persisted.get("notes", "")
+                        if not m.color and persisted.get("color"):
+                            m.color = persisted.get("color", "")
+                        if not m.notes and persisted.get("notes"):
+                            m.notes = persisted.get("notes", "")
                     return list(cached_items)
 
         # Pre-index existing media thumbnail filenames in one scandir (avoids N os.path.isfile calls)
@@ -817,6 +924,53 @@ class ProjectRepository:
                                 continue
                 except OSError:
                     pass
+
+        def _make_scanned_item(
+            cat_name: str,
+            identifier: str,
+            v_name: str,
+            v_path: str,
+            folder_path: str,
+            variation_name: str,
+            info: Dict[str, Any],
+        ) -> MediaItem:
+            info_copy = dict(info)
+            has_meta_file = bool(info_copy.pop("has_meta_json", False))
+            sidecar = self.read_media_metadata(folder_path) if has_meta_file else {}
+            m_thumb = (
+                get_media_thumbnail_path(project, norm_sid, cat_name, identifier, v_name, variation=variation_name)
+                if check_thumbs
+                else ""
+            )
+            has_t = bool(m_thumb and os.path.normcase(os.path.normpath(m_thumb)) in existing_thumbs)
+            m_key = make_media_key(norm_sid, cat_name, identifier, v_name, variation=variation_name)
+            legacy = project.get_media_meta(m_key)
+            color = sidecar["color"] if "color" in sidecar else legacy.get("color", "")
+            notes = sidecar["notes"] if "notes" in sidecar else legacy.get("notes", "")
+            return MediaItem(
+                shot_id=norm_sid,
+                category=cat_name,
+                identifier=identifier,
+                version=v_name,
+                variation=variation_name,
+                version_dir=os.path.normpath(v_path),
+                thumb_path=m_thumb,
+                has_thumb=has_t,
+                color=color,
+                notes=notes,
+                original_name=sidecar.get("original_name", ""),
+                source_version=sidecar.get("source_version", ""),
+                client_version=sidecar.get("client_version", ""),
+                delivery_name=sidecar.get("delivery_name", ""),
+                ingest_method=sidecar.get("ingest_method", ""),
+                resolution=sidecar.get("resolution", ""),
+                fps=sidecar.get("fps", 0.0),
+                codec=sidecar.get("codec", ""),
+                color_space=sidecar.get("color_space", ""),
+                artist=sidecar.get("artist", ""),
+                custom_fields=sidecar.get("custom_fields") if isinstance(sidecar.get("custom_fields"), dict) else {},
+                **info_copy,
+            )
 
         cat_pairs = tuple((cat_name, os.path.join(shot_dir, cat_name)) for cat_name in norm_cats)
 
@@ -848,40 +1002,37 @@ class ProjectRepository:
 
                 v_dirs.sort(key=lambda x: x[0].lower(), reverse=True)
                 for v_name, v_path in v_dirs:
-                    info = self.inspect_media_folder(v_path)
-                    if not info:
+                    # 1. Primary media directly in <version>/
+                    root_info = self.inspect_media_folder(v_path)
+                    if root_info:
+                        items.append(_make_scanned_item(cat_name, identifier, v_name, v_path, v_path, "", root_info))
+
+                    # 2. Nested media variations / AOV passes in <version>/<variation>/
+                    try:
+                        sub_entries = sorted(os.scandir(v_path), key=lambda e: e.name.lower())
+                    except OSError:
+                        sub_entries = []
+                    for sub_entry in sub_entries:
+                        if sub_entry.name.startswith(".") or sub_entry.name.startswith("_"):
+                            continue
                         try:
-                            sub_entries = sorted(os.scandir(v_path), key=lambda e: e.name)
-                        except OSError:
-                            sub_entries = []
-                        for sub_entry in sub_entries:
-                            try:
-                                if not sub_entry.is_dir():
-                                    continue
-                            except OSError:
+                            if not sub_entry.is_dir():
                                 continue
-                            info = self.inspect_media_folder(sub_entry.path)
-                            if info:
-                                info["aov"] = sub_entry.name
-                                break
-                    if info:
-                        m_thumb = get_media_thumbnail_path(project, norm_sid, cat_name, identifier, v_name) if check_thumbs else ""
-                        has_t = bool(m_thumb and os.path.normcase(os.path.normpath(m_thumb)) in existing_thumbs)
-                        m_key = make_media_key(norm_sid, cat_name, identifier, v_name)
-                        persisted = project.get_media_meta(m_key)
-                        item = MediaItem(
-                            shot_id=norm_sid,
-                            category=cat_name,
-                            identifier=identifier,
-                            version=v_name,
-                            version_dir=os.path.normpath(v_path),
-                            thumb_path=m_thumb,
-                            has_thumb=has_t,
-                            color=persisted.get("color", ""),
-                            notes=persisted.get("notes", ""),
-                            **info,
-                        )
-                        items.append(item)
+                        except OSError:
+                            continue
+                        sub_info = self.inspect_media_folder(sub_entry.path)
+                        if sub_info:
+                            items.append(
+                                _make_scanned_item(
+                                    cat_name,
+                                    identifier,
+                                    v_name,
+                                    v_path,
+                                    sub_entry.path,
+                                    sub_entry.name,
+                                    sub_info,
+                                )
+                            )
 
         if use_cache:
             post_sig = self._shot_media_dir_signature(shot_dir, norm_cats)
@@ -915,6 +1066,7 @@ class ProjectRepository:
 
         sequences: Dict[str, Dict[str, Any]] = {}
         single_entries: List[os.DirEntry] = []
+        has_meta_json = False
 
         for entry in entries:
             try:
@@ -923,6 +1075,11 @@ class ProjectRepository:
             except OSError:
                 continue
             f = entry.name
+            if f.lower() == MEDIA_META_FILENAME:
+                has_meta_json = True
+                continue
+            if f.startswith("._"):
+                continue
             dot_idx = f.rfind(".")
             ext = f[dot_idx:].lower() if dot_idx != -1 else ""
             if ext not in _VALID_MEDIA_ASSET_EXTS and not f.lower().endswith(".bgeo.sc"):
@@ -1007,6 +1164,7 @@ class ProjectRepository:
                 "mtime": mtime,
                 "modified_at": format_mtime(mtime),
                 "file_size": file_size,
+                "has_meta_json": has_meta_json,
             }
         elif single_entries:
             single_entries.sort(key=lambda e: e.name)
@@ -1035,5 +1193,6 @@ class ProjectRepository:
                 "mtime": mtime,
                 "modified_at": format_mtime(mtime),
                 "file_size": file_size,
+                "has_meta_json": has_meta_json,
             }
         return None

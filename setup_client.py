@@ -104,6 +104,12 @@ def run_diagnostics() -> Tuple[bool, List[str]]:
             print(f"  [FAIL] {label:30s} ({mod_name}) -> {e}")
             issues.append(f"Missing Python package: {mod_name}")
 
+    try:
+        import PyOpenColorIO as ocio
+        print(f"  [OK]   {'OpenColorIO (Color Engine)':30s} (PyOpenColorIO {ocio.__version__})")
+    except Exception:
+        print(f"  [INFO] {'OpenColorIO (Color Engine)':30s} not installed (Media Converter will use FFmpeg zscale/LUT fallback)")
+
     print("\n[Media & Color Tools]")
     ffmpeg_bin = config.get_ffmpeg_bin()
     ffprobe_bin = config.get_ffprobe_bin()

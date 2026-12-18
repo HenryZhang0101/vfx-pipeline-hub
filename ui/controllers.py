@@ -5,29 +5,28 @@ import re
 import shutil
 import struct
 import sys
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
 from qtpy.QtCore import QByteArray, QEventLoop, QMimeData, Qt, QThread, QUrl, Signal
 from qtpy.QtWidgets import QApplication, QMessageBox, QProgressDialog, QWidget
 
-from config import get_ocio_config, load_user_settings, open_path_in_os, save_user_settings
-from core.io.excel import merge_shots_from_excel, save_shots_to_excel
-from core.io.google_sheets import (
-    PRESERVE_THUMBS_SCRIPT_VERSION,
-    GoogleSheetSyncClient,
-    build_column_schema,
-    compare_timestamps,
-    format_iso_timestamp,
-    smart_merge,
+from config import (
+    get_ocio_config,
+    is_network_path,
+    load_user_settings,
+    open_path_in_os,
+    save_user_settings,
 )
 from core.models import Project, Shot
 from core.storage import ProjectRepository, sanitize_task_name
 from core.timecode import format_shot_id, split_shot_id
-from dccs import DCCRegistry
+
+if TYPE_CHECKING:
+    from dccs import DCCRegistry
 
 
 def get_recorded_recent_projects() -> List[str]:
-    """Return all recorded recent VFX project paths from user_settings.json (including offline/missing paths)."""
+    """Return all recorded recent VFX project paths from user_settings.json without blocking on network I/O."""
     settings = load_user_settings()
     recents: List[str] = []
     seen = set()
@@ -35,32 +34,52 @@ def get_recorded_recent_projects() -> List[str]:
         raw = str(p or "").strip()
         if not raw:
             continue
-        resolved = ProjectRepository.resolve_vfx_root(raw) if os.path.isdir(raw) else os.path.normpath(raw)
-        key = os.path.normcase(resolved)
+        norm = os.path.normpath(raw)
+        key = os.path.normcase(norm)
         if key not in seen:
             seen.add(key)
-            recents.append(resolved)
+            recents.append(norm)
     return recents
 
 
 def get_saved_recent_projects(initial_root: str = "") -> List[str]:
-    """Fast startup helper: returns deduplicated existing recent projects from user_settings.json only."""
+    """
+    Fast startup helper: returns deduplicated recent projects from user_settings.json.
+    Local directories are verified cheaply via os.path.isdir(); UNC/network paths are kept
+    without synchronous SMB probing so offline shares never stall app launch.
+    """
     settings = load_user_settings()
     recents: List[str] = []
     seen = set()
     for p in settings.get("recent_projects", []):
-        if p and os.path.isdir(p):
-            resolved = ProjectRepository.resolve_vfx_root(p)
+        raw = str(p or "").strip()
+        if not raw:
+            continue
+        if is_network_path(raw):
+            resolved = os.path.normpath(raw)
+            key = os.path.normcase(resolved)
+            if key not in seen:
+                seen.add(key)
+                recents.append(resolved)
+            continue
+        if os.path.isdir(raw):
+            resolved = ProjectRepository.resolve_vfx_root(raw)
             key = os.path.normcase(resolved)
             if os.path.isdir(resolved) and key not in seen:
                 seen.add(key)
                 recents.append(resolved)
 
-    if initial_root and os.path.isdir(initial_root):
-        norm_init = ProjectRepository.resolve_vfx_root(initial_root)
-        key_init = os.path.normcase(norm_init)
-        recents = [r for r in recents if os.path.normcase(r) != key_init]
-        recents.insert(0, norm_init)
+    if initial_root:
+        init_raw = str(initial_root).strip()
+        if init_raw and (is_network_path(init_raw) or os.path.isdir(init_raw)):
+            norm_init = (
+                os.path.normpath(init_raw)
+                if is_network_path(init_raw)
+                else ProjectRepository.resolve_vfx_root(init_raw)
+            )
+            key_init = os.path.normcase(norm_init)
+            recents = [r for r in recents if os.path.normcase(r) != key_init]
+            recents.insert(0, norm_init)
 
     return recents
 
@@ -118,15 +137,42 @@ def discover_recent_projects(initial_root: str = "") -> List[str]:
     return recents
 
 
-def register_recent_project(root_dir: str) -> None:
-    """Persist a VFX project root directory at the top of user_settings.json recent_projects."""
+def register_recent_project(root_dir: str, project_name: str = "") -> None:
+    """Persist a VFX project root directory (and optional cached display name) at the top of recent_projects."""
     if not root_dir:
         return
-    norm_root = ProjectRepository.resolve_vfx_root(root_dir)
+    norm_root = (
+        os.path.normpath(root_dir)
+        if is_network_path(root_dir)
+        else ProjectRepository.resolve_vfx_root(root_dir)
+    )
     key_root = os.path.normcase(norm_root)
+    settings = load_user_settings()
+    existing_raw = settings.get("recent_projects", [])
     recents = [r for r in get_recorded_recent_projects() if os.path.normcase(r) != key_root]
     recents.insert(0, norm_root)
-    save_user_settings({"recent_projects": recents[:50], "last_project_root": norm_root})
+    recents = recents[:50]
+
+    names_cache = dict(settings.get("recent_project_names") or {})
+    clean_name = (project_name or "").strip()
+    name_changed = False
+    if clean_name and names_cache.get(key_root) != clean_name:
+        names_cache[key_root] = clean_name
+        name_changed = True
+
+    already_current = (
+        not name_changed
+        and settings.get("last_project_root") == norm_root
+        and isinstance(existing_raw, list)
+        and existing_raw == recents
+    )
+    if already_current:
+        return
+
+    payload: Dict[str, Any] = {"recent_projects": recents, "last_project_root": norm_root}
+    if name_changed:
+        payload["recent_project_names"] = names_cache
+    save_user_settings(payload)
 
 
 def set_recent_projects(paths: List[str]) -> List[str]:
@@ -137,7 +183,10 @@ def set_recent_projects(paths: List[str]) -> List[str]:
         raw = str(p or "").strip()
         if not raw:
             continue
-        resolved = ProjectRepository.resolve_vfx_root(raw) if os.path.isdir(raw) else os.path.normpath(raw)
+        if is_network_path(raw):
+            resolved = os.path.normpath(raw)
+        else:
+            resolved = ProjectRepository.resolve_vfx_root(raw) if os.path.isdir(raw) else os.path.normpath(raw)
         key = os.path.normcase(resolved)
         if key not in seen:
             seen.add(key)
@@ -152,7 +201,19 @@ def set_recent_projects(paths: List[str]) -> List[str]:
     elif cleaned:
         last_root = cleaned[0]
 
-    save_user_settings({"recent_projects": cleaned, "last_project_root": last_root})
+    old_names = settings.get("recent_project_names")
+    pruned_names = (
+        {k: v for k, v in old_names.items() if k in seen}
+        if isinstance(old_names, dict)
+        else {}
+    )
+    save_user_settings(
+        {
+            "recent_projects": cleaned,
+            "last_project_root": last_root,
+            "recent_project_names": pruned_names,
+        }
+    )
     return cleaned
 
 
@@ -160,7 +221,12 @@ def remove_recent_project(root_dir: str) -> List[str]:
     """Remove a VFX project root directory from user_settings.json recent_projects."""
     if not root_dir:
         return get_recorded_recent_projects()
-    norm_target = os.path.normcase(ProjectRepository.resolve_vfx_root(root_dir) if os.path.isdir(root_dir) else os.path.normpath(root_dir))
+    if is_network_path(root_dir):
+        norm_target = os.path.normcase(os.path.normpath(root_dir))
+    else:
+        norm_target = os.path.normcase(
+            ProjectRepository.resolve_vfx_root(root_dir) if os.path.isdir(root_dir) else os.path.normpath(root_dir)
+        )
     remaining = [r for r in get_recorded_recent_projects() if os.path.normcase(r) != norm_target]
     return set_recent_projects(remaining)
 
@@ -178,6 +244,9 @@ def load_excel_into_project(
         return False, "No active project.", 0, 0
     if not file_path or not os.path.isfile(file_path):
         return False, f"Excel file not found:\n{file_path}", 0, 0
+    from core.io.excel import merge_shots_from_excel
+    from core.io.google_sheets import format_iso_timestamp
+
     total, updated, added = merge_shots_from_excel(project, file_path)
     if total == 0:
         return False, f"No shots found in Excel file:\n{os.path.basename(file_path)}", 0, 0
@@ -225,10 +294,13 @@ def build_shot_dcc_context(
     w_int, h_int = int(round(float(w))), int(round(float(h)))
 
     all_media = repo.scan_all_shot_media(project, shot_id) if (project and repo) else []
+    _review_vars = {"slated", "qc", "delivery"}
     plates = [
         m.to_dict() if hasattr(m, "to_dict") else dict(m)
         for m in all_media
-        if m.get("category") == "media" and m.get("identifier", "").lower() != "comp"
+        if m.get("category") == "media"
+        and m.get("identifier", "").lower() != "comp"
+        and (m.get("variation") or m.get("aov") or "").strip().lower() not in _review_vars
     ]
     ctx: Dict[str, Any] = {
         "project_name": project.name if project else "",
@@ -345,7 +417,7 @@ def launch_dcc_scene_path(
 
 
 def launch_dcc_scene(
-    dcc_registry: DCCRegistry,
+    dcc_registry: "DCCRegistry",
     project: Optional[Project],
     repo: Optional[ProjectRepository],
     shot_obj: Optional[Shot],
@@ -369,7 +441,7 @@ def launch_dcc_scene(
 
 
 def version_up_dcc_scene(
-    dcc_registry: DCCRegistry,
+    dcc_registry: "DCCRegistry",
     project: Project,
     repo: ProjectRepository,
     shot_obj: Optional[Shot],
@@ -428,19 +500,32 @@ def build_qt_clip_info(
     eff_fps = project.effective_shot_fps(sh_obj)
     shot_info = {"startFrame": sf, "endFrame": ef, "fps": eff_fps}
 
-    src_path = media_record.get("version_dir") if media_record.get("is_sequence") else media_record.get("first_file_path", "")
+    src_path = (
+        (media_record.get("folder_path") or media_record.get("version_dir"))
+        if media_record.get("is_sequence")
+        else media_record.get("first_file_path", "")
+    )
     if not src_path or not os.path.exists(src_path):
         src_path = media_record.get("first_file_path", "")
     if not src_path or not os.path.exists(src_path):
         return None
 
-    return slate_tool.inspect_clip_source(
+    info = slate_tool.inspect_clip_source(
         source_path=src_path,
         shot_id=shot_id,
         identifier=media_record.get("identifier", "comp"),
         version=media_record.get("version", "v0001"),
         shot_info=shot_info,
     )
+    if info:
+        info["category"] = media_record.get("category", "media")
+        info["source_version"] = media_record.get("version", info.get("stem_version", "v0001"))
+        info["source_variation"] = media_record.get("variation") or media_record.get("aov", "")
+        if media_record.get("client_version"):
+            info["client_version"] = media_record.get("client_version")
+        if media_record.get("notes"):
+            info["notes"] = media_record.get("notes")
+    return info
 
 
 def collect_latest_shot_media(
@@ -457,8 +542,10 @@ def collect_latest_shot_media(
         if not playable:
             missing.append(s_rec.shot_id)
             continue
-        comp_versions = [m for m in playable if m.get("identifier", "").lower() == "comp"]
-        chosen = comp_versions[0] if comp_versions else playable[0]
+        primaries = [m for m in playable if not (m.get("variation") or m.get("aov"))]
+        pool = primaries or playable
+        comp_versions = [m for m in pool if m.get("identifier", "").lower() == "comp"]
+        chosen = comp_versions[0] if comp_versions else pool[0]
         found.append((s_rec.shot_id, chosen))
     return found, missing
 
@@ -470,14 +557,15 @@ def open_send_to_client_dialog(
     clips: List[Dict[str, Any]],
     initial_mode: str = "qt_review",
     repo: Optional[ProjectRepository] = None,
+    on_completed: Optional[Callable[[List[str]], None]] = None,
 ) -> Any:
-    """Open the unified Send to Client (BatchQTExportDialog) window non-modally."""
+    """Open the unified Media Converter (MediaConverterDialog / BatchQTExportDialog) non-modally."""
     from config import DEFAULT_EXPORT_FOLDER
-    from ui.dialogs.batch_qt_export_dialog import BatchQTExportDialog
+    from ui.dialogs.media_converter_dialog import MediaConverterDialog
 
     proj_root = project.vfx_root if project else ""
     exp_folder = project.export_folder if project else DEFAULT_EXPORT_FOLDER
-    dlg = BatchQTExportDialog(
+    dlg = MediaConverterDialog(
         parent,
         slate_tool,
         clips,
@@ -487,6 +575,8 @@ def open_send_to_client_dialog(
         project=project,
         repo=repo,
     )
+    if on_completed is not None:
+        dlg.conversion_completed.connect(on_completed)
     dlg.setWindowModality(Qt.NonModal)
     dlg.setAttribute(Qt.WA_DeleteOnClose, True)
     if parent is not None:
@@ -502,6 +592,9 @@ def open_send_to_client_dialog(
     return dlg
 
 
+open_media_converter_dialog = open_send_to_client_dialog
+
+
 def save_project_session(
     project: Project,
     repo: ProjectRepository,
@@ -509,10 +602,14 @@ def save_project_session(
     timestamp: Optional[str] = None,
 ) -> str:
     """Persist project.json and optionally <Project>_ShotList.xlsx. Returns ISO timestamp."""
+    from core.io.google_sheets import format_iso_timestamp
+
     now_ts = timestamp or format_iso_timestamp()
     project.last_modified = now_ts
     repo.save(project)
     if write_excel:
+        from core.io.excel import save_shots_to_excel
+
         save_shots_to_excel(
             project.default_excel_path,
             project.all_shots(),
@@ -596,6 +693,16 @@ def sync_google_sheet_interactive(
     url = project.google_sheet_url
     if not url:
         return False, "NO_URL"
+
+    from core.io.excel import save_shots_to_excel
+    from core.io.google_sheets import (
+        PRESERVE_THUMBS_SCRIPT_VERSION,
+        GoogleSheetSyncClient,
+        build_column_schema,
+        compare_timestamps,
+        format_iso_timestamp,
+        smart_merge,
+    )
 
     client = GoogleSheetSyncClient(url)
     ok, msg, remote_meta = _run_cloud_task_with_progress(

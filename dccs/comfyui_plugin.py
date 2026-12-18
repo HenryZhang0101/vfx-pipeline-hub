@@ -5,21 +5,9 @@ import re
 import shutil
 import subprocess
 import sys
-import webbrowser
 from typing import Any, Dict, List, Optional, Tuple
 
 from dccs.base_dcc import BaseDCCPlugin
-from dccs.comfyui.server_client import (
-    ping_comfyui,
-    ping_pipeline_extension,
-    push_workflow_to_server,
-    resolve_server_url,
-    write_extra_paths_yaml,
-)
-from dccs.comfyui.workflow_template import (
-    generate_bootstrapped_workflow,
-    update_workflow_version,
-)
 
 
 def _iter_fixed_windows_drives() -> List[str]:
@@ -193,6 +181,8 @@ class ComfyUIDCCPlugin(BaseDCCPlugin):
     ) -> Tuple[bool, str]:
         """Creates a bootstrapped ComfyUI UI-format (.json) workflow inside `<shot>/scenes/<task>/`."""
         try:
+            from dccs.comfyui.workflow_template import generate_bootstrapped_workflow
+
             os.makedirs(os.path.dirname(scene_filepath), exist_ok=True)
             wf = generate_bootstrapped_workflow(
                 scene_filepath=scene_filepath,
@@ -225,6 +215,8 @@ class ComfyUIDCCPlugin(BaseDCCPlugin):
             old_ver = m_old.group(1) if m_old else ""
 
             if isinstance(wf_data, dict):
+                from dccs.comfyui.workflow_template import update_workflow_version
+
                 update_workflow_version(wf_data, old_ver=old_ver, new_ver=new_ver, new_filepath=new_filepath)
                 with open(new_filepath, "w", encoding="utf-8") as f:
                     json.dump(wf_data, f, indent=2)
@@ -246,6 +238,8 @@ class ComfyUIDCCPlugin(BaseDCCPlugin):
         scene_filepath: str,
         shot_context: Dict[str, Any],
     ) -> List[str]:
+        from dccs.comfyui.server_client import write_extra_paths_yaml
+
         py_exe, main_py, _ = resolve_comfyui_portable_paths(exe)
         yaml_path = write_extra_paths_yaml(self._custom_nodes_parent_dir())
         extra_lower = {str(a).strip().lower() for a in self._extra_args}
@@ -278,6 +272,14 @@ class ComfyUIDCCPlugin(BaseDCCPlugin):
         """
         if not os.path.isfile(scene_filepath):
             return False, f"Workflow file does not exist: {scene_filepath}"
+
+        import webbrowser
+        from dccs.comfyui.server_client import (
+            ping_comfyui,
+            ping_pipeline_extension,
+            push_workflow_to_server,
+            resolve_server_url,
+        )
 
         ctx = dict(shot_context or {})
         ctx["workflow_path"] = os.path.normpath(scene_filepath)

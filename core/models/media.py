@@ -9,12 +9,21 @@ from config import DEFAULT_START_FRAME
 from core.timecode import format_shot_id, split_shot_id
 
 
-def make_media_key(shot_id: str, category: str, identifier: str, version: str) -> str:
-    """Canonical, OS-independent key identifying a media/asset version within a Project."""
+def make_media_key(
+    shot_id: str,
+    category: str,
+    identifier: str,
+    version: str,
+    variation: str = "",
+) -> str:
+    """Canonical, OS-independent key identifying a media/asset version (and optional variation) within a Project."""
     sid = (shot_id or "").strip()
     cat = (category or "media").strip().lower()
     ident = (identifier or "").strip()
     ver = (version or "v0001").strip().lower()
+    var = (variation or "").strip().lower()
+    if var:
+        return f"{sid}|{cat}|{ident}|{ver}|{var}"
     return f"{sid}|{cat}|{ident}|{ver}"
 
 
@@ -57,6 +66,7 @@ class MediaItem:
         start_frame: int = DEFAULT_START_FRAME,
         end_frame: int = DEFAULT_START_FRAME,
         frame_count: int = 1,
+        variation: str = "",
         aov: str = "",
         thumb_path: str = "",
         has_thumb: Optional[bool] = None,
@@ -65,6 +75,17 @@ class MediaItem:
         file_size: int = 0,
         color: str = "",
         notes: str = "",
+        original_name: str = "",
+        source_version: str = "",
+        client_version: str = "",
+        delivery_name: str = "",
+        ingest_method: str = "",
+        resolution: str = "",
+        fps: float = 0.0,
+        codec: str = "",
+        color_space: str = "",
+        artist: str = "",
+        custom_fields: Optional[Dict[str, Any]] = None,
         **kwargs,
     ):
         if not shot_id and (seq or shot):
@@ -89,7 +110,8 @@ class MediaItem:
         self.start_frame = int(start_frame) if start_frame is not None else DEFAULT_START_FRAME
         self.end_frame = int(end_frame) if end_frame is not None else self.start_frame
         self.frame_count = max(1, int(frame_count)) if frame_count else 1
-        self.aov = (aov or "").strip()
+        var_val = (variation or aov or "").strip()
+        self._variation = var_val
         self.thumb_path = thumb_path or ""
         if has_thumb is None:
             self.has_thumb = bool(self.thumb_path and os.path.isfile(self.thumb_path))
@@ -108,6 +130,20 @@ class MediaItem:
 
         self.color = (color or "").strip()
         self.notes = (notes or "").strip()
+        self.original_name = (original_name or "").strip()
+        self.source_version = (source_version or "").strip()
+        self.client_version = (client_version or "").strip()
+        self.delivery_name = (delivery_name or "").strip()
+        self.ingest_method = (ingest_method or "").strip()
+        self.resolution = (resolution or "").strip()
+        try:
+            self.fps = float(fps) if fps else 0.0
+        except (TypeError, ValueError):
+            self.fps = 0.0
+        self.codec = (codec or "").strip()
+        self.color_space = (color_space or "").strip()
+        self.artist = (artist or "").strip()
+        self.custom_fields: Dict[str, Any] = dict(custom_fields) if isinstance(custom_fields, dict) else {}
 
     @property
     def seq(self) -> str:
@@ -130,13 +166,35 @@ class MediaItem:
         self.shot_id = format_shot_id(s, val)
 
     @property
-    def media_key(self) -> str:
-        return make_media_key(self.shot_id, self.category, self.identifier, self.version)
+    def variation(self) -> str:
+        return self._variation
+
+    @variation.setter
+    def variation(self, val: str) -> None:
+        self._variation = str(val or "").strip()
 
     @property
-    def group_key(self) -> Tuple[str, str, str]:
-        """Grouping key for identifying the latest version per (shot, category, identifier)."""
-        return (self.shot_id.lower(), self.category.lower(), self.identifier.lower())
+    def aov(self) -> str:
+        """Backwards-compatible alias for `variation`."""
+        return self._variation
+
+    @aov.setter
+    def aov(self, val: str) -> None:
+        self._variation = str(val or "").strip()
+
+    @property
+    def is_primary(self) -> bool:
+        """True when this item is the primary master stream at the version root (no variation)."""
+        return not bool(self._variation)
+
+    @property
+    def media_key(self) -> str:
+        return make_media_key(self.shot_id, self.category, self.identifier, self.version, self._variation)
+
+    @property
+    def group_key(self) -> Tuple[str, str, str, str]:
+        """Grouping key for identifying the latest version per (shot, category, identifier, variation)."""
+        return (self.shot_id.lower(), self.category.lower(), self.identifier.lower(), self._variation.lower())
 
     @property
     def version_num(self) -> int:
@@ -145,6 +203,8 @@ class MediaItem:
 
     @property
     def label(self) -> str:
+        if self._variation:
+            return f"[{self.category}] {self.identifier}/{self._variation} / {self.version}"
         return f"[{self.category}] {self.identifier} / {self.version}"
 
     @property
@@ -180,8 +240,9 @@ class MediaItem:
         if search_text:
             q = search_text.lower().strip()
             haystack = (
-                f"{self.shot_id} {self.category} {self.identifier} "
-                f"{self.version} {self.display_file} {self.ext} {self.aov} {self.notes}"
+                f"{self.shot_id} {self.category} {self.identifier} {self._variation} "
+                f"{self.version} {self.display_file} {self.ext} {self.notes} "
+                f"{self.original_name} {self.delivery_name} {self.client_version}"
             ).lower()
             if q not in haystack:
                 return False
@@ -207,7 +268,8 @@ class MediaItem:
             "start_frame": self.start_frame,
             "end_frame": self.end_frame,
             "frame_count": self.frame_count,
-            "aov": self.aov,
+            "variation": self._variation,
+            "aov": self._variation,
             "label": self.label,
             "thumb_path": self.thumb_path,
             "has_thumb": self.has_thumb,
@@ -216,6 +278,17 @@ class MediaItem:
             "file_size": self.file_size,
             "color": self.color,
             "notes": self.notes,
+            "original_name": self.original_name,
+            "source_version": self.source_version,
+            "client_version": self.client_version,
+            "delivery_name": self.delivery_name,
+            "ingest_method": self.ingest_method,
+            "resolution": self.resolution,
+            "fps": self.fps,
+            "codec": self.codec,
+            "color_space": self.color_space,
+            "artist": self.artist,
+            "custom_fields": dict(self.custom_fields),
             "media_key": self.media_key,
         }
 
@@ -244,6 +317,7 @@ class MediaItem:
         "start_frame",
         "end_frame",
         "frame_count",
+        "variation",
         "aov",
         "label",
         "thumb_path",
@@ -253,6 +327,17 @@ class MediaItem:
         "file_size",
         "color",
         "notes",
+        "original_name",
+        "source_version",
+        "client_version",
+        "delivery_name",
+        "ingest_method",
+        "resolution",
+        "fps",
+        "codec",
+        "color_space",
+        "artist",
+        "custom_fields",
         "media_key",
     )
 

@@ -6,12 +6,32 @@ import os
 import sys
 
 try:
-    from qtpy.QtGui import QColor, QIcon
+    from qtpy.QtCore import QPointF, Qt
+    from qtpy.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
 except ImportError:
-    from PySide6.QtGui import QColor, QIcon
+    from PySide6.QtCore import QPointF, Qt
+    from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
 from config import APP_ICON_ICO, APP_ICON_PNG, PIPELINE_ICONS_DIR, load_user_settings
 
 DEFAULT_ACCENT_COLOR = "#2383E2"
+_ACTIVE_ACCENT_COLOR = DEFAULT_ACCENT_COLOR
+_QSS_CACHE = {}  # accent_hex -> rendered QSS string
+_APP_ICON_CACHE = None
+_CHEVRON_ICON_CACHE = {}  # (direction, color_hex, size) -> QIcon
+
+# Single native OS font family avoids Qt 6's expensive missing-font fallback scan (~170-230ms on Windows)
+if sys.platform == "win32":
+    UI_FONT_FAMILY = "Segoe UI"
+    UI_MONO_FONT_FAMILY = "Consolas"
+    _QSS_FONT_FAMILY = '"Segoe UI"'
+elif sys.platform == "darwin":
+    UI_FONT_FAMILY = ".AppleSystemUIFont"
+    UI_MONO_FONT_FAMILY = "Menlo"
+    _QSS_FONT_FAMILY = '".AppleSystemUIFont"'
+else:
+    UI_FONT_FAMILY = "Sans Serif"
+    UI_MONO_FONT_FAMILY = "Monospace"
+    _QSS_FONT_FAMILY = "sans-serif"
 
 ACCENT_PRESETS = [
     ("Notion Blue", "#2383E2"),
@@ -55,19 +75,24 @@ def _rgba_from_hex(color_hex: str, alpha: float) -> str:
 
 
 def build_notion_dark_qss(accent_color: str = DEFAULT_ACCENT_COLOR) -> str:
-    """Build the Notion Dark QSS stylesheet with the given hex accent color."""
+    """Build (or return cached) Notion Dark QSS stylesheet with the given hex accent color."""
+    global _ACTIVE_ACCENT_COLOR
     t = NOTION_DARK_TOKENS
     accent = _normalize_hex(accent_color)
+    _ACTIVE_ACCENT_COLOR = accent
+    cached = _QSS_CACHE.get(accent)
+    if cached is not None:
+        return cached
     accent_hover = _adjust_hex(accent, 114)
     sel_bg = _rgba_from_hex(accent, 0.24)
     sel_bg_inactive = _rgba_from_hex(accent, 0.14)
     arrow_url = os.path.join(PIPELINE_ICONS_DIR, "dropdown_arrow.png").replace("\\", "/")
     arrow_hover_url = os.path.join(PIPELINE_ICONS_DIR, "dropdown_arrow_hover.png").replace("\\", "/")
-    return f"""
+    qss = f"""
 QMainWindow, QDialog, QWidget {{
     background-color: {t["bg"]};
     color: {t["text"]};
-    font-family: "Segoe UI", "Inter", -apple-system, sans-serif;
+    font-family: {_QSS_FONT_FAMILY};
     font-size: 12px;
 }}
 QCheckBox, QLabel {{
@@ -334,6 +359,33 @@ QTreeView::branch:selected,
 QTreeView::branch:selected:!active {{
     background-color: transparent;
 }}
+QTreeView#media_tree {{
+    background-color: {t["bg"]};
+    border: 1px solid {t["border"]};
+    border-radius: 6px;
+    padding: 0px;
+    show-decoration-selected: 1;
+}}
+QTreeView#media_tree::item,
+QTreeView#media_tree::item:hover,
+QTreeView#media_tree::item:selected,
+QTreeView#media_tree::item:selected:!active {{
+    padding: 0px;
+    margin: 0px;
+    border: none;
+    border-radius: 0px;
+    background-color: transparent;
+}}
+QTreeView#media_tree::branch,
+QTreeView#media_tree::branch:hover,
+QTreeView#media_tree::branch:selected,
+QTreeView#media_tree::branch:selected:!active,
+QTreeView#media_tree::branch:has-children:closed,
+QTreeView#media_tree::branch:has-children:open {{
+    background-color: transparent;
+    border-image: none;
+    image: none;
+}}
 QTableView QComboBox, QTableWidget QComboBox {{
     background-color: transparent;
     border: 1px solid transparent;
@@ -490,20 +542,78 @@ QCalendarWidget QAbstractItemView:disabled {{
     color: {t["disabled_text"]};
 }}
 """
+    _QSS_CACHE[accent] = qss
+    return qss
+
+
+def get_active_accent_color() -> str:
+    """Return the most recently resolved active accent hex color (zero disk I/O during paint)."""
+    return _ACTIVE_ACCENT_COLOR
 
 
 def get_active_stylesheet() -> str:
     """Return the Notion Dark stylesheet using the user's saved accent_color."""
+    global _ACTIVE_ACCENT_COLOR
     settings = load_user_settings()
-    return build_notion_dark_qss(settings.get("accent_color", DEFAULT_ACCENT_COLOR))
+    accent = _normalize_hex(settings.get("accent_color", DEFAULT_ACCENT_COLOR))
+    _ACTIVE_ACCENT_COLOR = accent
+    return build_notion_dark_qss(accent)
 
 
 def get_app_icon() -> QIcon:
-    """Return the shared VFX Pipeline Hub application icon (multi-size ICO on Windows, PNG elsewhere)."""
+    """Return the shared VFX Pipeline Hub application icon (cached after first load)."""
+    global _APP_ICON_CACHE
+    if _APP_ICON_CACHE is not None:
+        return _APP_ICON_CACHE
     candidates = [APP_ICON_ICO, APP_ICON_PNG] if sys.platform == "win32" else [APP_ICON_PNG, APP_ICON_ICO]
     for path in candidates:
         if path and os.path.isfile(path):
             icon = QIcon(path)
             if not icon.isNull():
+                _APP_ICON_CACHE = icon
                 return icon
     return QIcon()
+
+
+def draw_chevron(painter: QPainter, rect, direction: str = "down", color: str = "#9B9A97", half_span: float = 3.0) -> None:
+    """
+    Paint a crisp vector chevron inside `rect` without relying on Unicode triangle glyphs
+    (which are missing from Segoe UI and trigger a ~195ms Qt 6 DirectWrite font fallback scan).
+    """
+    cx = float(rect.center().x())
+    cy = float(rect.center().y())
+    s = float(half_span)
+    pen = QPen(QColor(color), 1.4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+    painter.save()
+    painter.setRenderHint(QPainter.Antialiasing, True)
+    painter.setPen(pen)
+    if direction == "right":
+        painter.drawPolyline([
+            QPointF(cx - s * 0.55, cy - s),
+            QPointF(cx + s * 0.65, cy),
+            QPointF(cx - s * 0.55, cy + s),
+        ])
+    else:
+        painter.drawPolyline([
+            QPointF(cx - s, cy - s * 0.55),
+            QPointF(cx, cy + s * 0.65),
+            QPointF(cx + s, cy - s * 0.55),
+        ])
+    painter.restore()
+
+
+def get_chevron_icon(direction: str = "down", color: str = "#9B9A97", size: int = 12) -> QIcon:
+    """Return a cached vector-painted QIcon chevron ('down' or 'right') with zero font fallback."""
+    key = (direction, color, int(size))
+    cached = _CHEVRON_ICON_CACHE.get(key)
+    if cached is not None:
+        return cached
+    sz = max(8, int(size))
+    pix = QPixmap(sz, sz)
+    pix.fill(Qt.transparent)
+    p = QPainter(pix)
+    draw_chevron(p, pix.rect(), direction=direction, color=color, half_span=max(2.5, sz * 0.28))
+    p.end()
+    icon = QIcon(pix)
+    _CHEVRON_ICON_CACHE[key] = icon
+    return icon

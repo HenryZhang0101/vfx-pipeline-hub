@@ -3,7 +3,7 @@ DCC Launcher Window — Prism 2–Inspired 3-Column Artist Scene Browser & Launc
 """
 
 import os
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from qtpy.QtCore import Qt, QTimer
 from qtpy.QtGui import QColor, QFont, QKeySequence
@@ -44,7 +44,6 @@ from core.storage import ProjectRepository, sanitize_task_name
 from core.thumbnails import find_existing_shot_thumbnail
 from core.timecode import format_shot_id
 from dccs import DCCRegistry
-from tools import ToolRegistry
 from ui.controllers import (
     create_dcc_scene,
     launch_dcc_scene,
@@ -53,19 +52,16 @@ from ui.controllers import (
     toggle_always_on_top,
     version_up_dcc_scene,
 )
-from ui.dialogs import (
-    AddTaskDialog,
-    AppSettingsDialog,
-    CreateDCCSceneDialog,
-    DCCSettingsDialog,
-)
-from ui.theme import get_active_stylesheet, get_app_icon
+from ui.theme import UI_FONT_FAMILY, get_active_stylesheet, get_app_icon, get_chevron_icon
 from ui.widgets import (
     ProjectSelectorBar,
     ThumbnailService,
     make_color_dot_icon,
     render_thumbnail_pixmap,
 )
+
+if TYPE_CHECKING:
+    from tools import ToolRegistry
 
 
 _DCC_SHORT_NAMES: Dict[str, str] = {
@@ -85,10 +81,24 @@ _DCC_DEFAULT_TASKS: Dict[str, str] = {
     "comfyui": "ai",
 }
 
-_BOLD_FONT = QFont("Segoe UI", 9, QFont.Bold)
-_SEQ_FONT = QFont("Segoe UI", 9, QFont.DemiBold)
+_BOLD_FONT: Optional[QFont] = None
+_SEQ_FONT: Optional[QFont] = None
 _MUTED_COLOR = QColor("#9B9A97")
 _TEXT_COLOR = QColor("#E3E2E0")
+
+
+def _bold_font() -> QFont:
+    global _BOLD_FONT
+    if _BOLD_FONT is None:
+        _BOLD_FONT = QFont(UI_FONT_FAMILY, 9, QFont.Bold)
+    return _BOLD_FONT
+
+
+def _seq_font() -> QFont:
+    global _SEQ_FONT
+    if _SEQ_FONT is None:
+        _SEQ_FONT = QFont(UI_FONT_FAMILY, 9, QFont.DemiBold)
+    return _SEQ_FONT
 
 
 class DCCLauncherWindow(QMainWindow):
@@ -97,7 +107,7 @@ class DCCLauncherWindow(QMainWindow):
     def __init__(self, initial_project_root: str = "", initial_shot_id: str = ""):
         super().__init__()
         self.dcc_registry = DCCRegistry()
-        self.tool_registry = ToolRegistry()
+        self._tool_registry: Optional["ToolRegistry"] = None
         self.repo = ProjectRepository()
         self.project: Optional[Project] = None
         self.current_shot: Optional[Shot] = None
@@ -127,6 +137,14 @@ class DCCLauncherWindow(QMainWindow):
         else:
             self._update_shot_info_card()
             self._update_empty_scene_state()
+
+    @property
+    def tool_registry(self) -> "ToolRegistry":
+        if self._tool_registry is None:
+            from tools import ToolRegistry
+
+            self._tool_registry = ToolRegistry()
+        return self._tool_registry
 
     # =========================================================================
     # MENU BAR & UI CONSTRUCTION
@@ -543,8 +561,8 @@ class DCCLauncherWindow(QMainWindow):
         self.thumb_service.clear_pending()
         self.project = self.repo.load(vfx_root)
         self.repo.initialize_structure(self.project)
-        register_recent_project(self.project.vfx_root)
-        self.project_bar.select_or_insert(self.project.vfx_root)
+        register_recent_project(self.project.vfx_root, project_name=self.project.name)
+        self.project_bar.select_or_insert(self.project.vfx_root, project_name=self.project.name)
         self.setWindowTitle(f"DCC Launcher — {self.project.name} ({self.project.vfx_root})")
         self.shot_search_edit.blockSignals(True)
         self.shot_search_edit.clear()
@@ -598,7 +616,7 @@ class DCCLauncherWindow(QMainWindow):
                 continue
 
             seq_item = QTreeWidgetItem(self.shot_tree)
-            seq_item.setFont(0, _SEQ_FONT)
+            seq_item.setFont(0, _seq_font())
             seq_item.setData(0, Qt.UserRole, None)
             seq_item.setData(0, Qt.UserRole + 1, seq_obj.name)
             seq_item.setData(0, Qt.UserRole + 2, len(shots))
@@ -625,7 +643,6 @@ class DCCLauncherWindow(QMainWindow):
                 if prev_sid and sh.shot_id.lower() == prev_sid.lower():
                     target_item = sh_item
 
-        self.shot_tree.blockSignals(False)
         self.shot_count_lbl.setText(str(total_shots))
         self._apply_shot_filter(self.shot_search_edit.text())
 
@@ -635,8 +652,10 @@ class DCCLauncherWindow(QMainWindow):
                 chosen.parent().setExpanded(True)
             self.shot_tree.setCurrentItem(chosen)
             self.shot_tree.scrollToItem(chosen, QAbstractItemView.PositionAtCenter)
+            self.shot_tree.blockSignals(False)
             self._on_shot_tree_selection_changed(chosen, None)
         else:
+            self.shot_tree.blockSignals(False)
             self.current_shot = None
             self.current_task = ""
             self._current_scenes = []
@@ -681,8 +700,8 @@ class DCCLauncherWindow(QMainWindow):
         count = seq_item.data(0, Qt.UserRole + 2)
         if count is None:
             count = seq_item.childCount()
-        arrow = "▾" if seq_item.isExpanded() else "▸"
-        seq_item.setText(0, f"{arrow} {seq_name}  ({count})")
+        seq_item.setIcon(0, get_chevron_icon("down" if seq_item.isExpanded() else "right", "#9B9A97", 11))
+        seq_item.setText(0, f"{seq_name}  ({count})")
 
     def _on_shot_tree_item_clicked(self, item: QTreeWidgetItem, _col: int) -> None:
         if item is not None and item.parent() is None and item.data(0, Qt.UserRole) is None:
@@ -733,8 +752,6 @@ class DCCLauncherWindow(QMainWindow):
             if desired and name.lower() == desired:
                 target_row = idx
 
-        self.task_list.blockSignals(False)
-
         if tasks:
             chosen_row = target_row if target_row >= 0 else (first_non_empty_row if first_non_empty_row >= 0 else 0)
             self.task_list.setCurrentRow(chosen_row)
@@ -742,6 +759,7 @@ class DCCLauncherWindow(QMainWindow):
         else:
             self.current_task = ""
 
+        self.task_list.blockSignals(False)
         self.refresh_scenes()
 
     def _on_task_selection_changed(
@@ -911,7 +929,7 @@ class DCCLauncherWindow(QMainWindow):
             tip = f"{sc['filename']}\n{sc['filepath']}"
 
             v_item = QTableWidgetItem(sc["version"])
-            v_item.setFont(_BOLD_FONT)
+            v_item.setFont(_bold_font())
             v_item.setData(Qt.UserRole, sc)
             v_item.setToolTip(tip)
             self.scene_table.setItem(r_idx, 0, v_item)
@@ -967,6 +985,8 @@ class DCCLauncherWindow(QMainWindow):
         if not self.project or not self.current_shot:
             QMessageBox.information(self, "No Shot Selected", "Select a shot first.")
             return
+        from ui.dialogs.add_task_dialog import AddTaskDialog
+
         existing = [t["name"] for t in self.repo.scan_shot_tasks(self.project, self.current_shot.shot_id)]
         dlg = AddTaskDialog(self, self.current_shot.shot_id, existing_tasks=existing)
         if dlg.exec_() != QDialog.Accepted:
@@ -1053,6 +1073,8 @@ class DCCLauncherWindow(QMainWindow):
         if not self.project or not self.current_shot:
             QMessageBox.information(self, "No Shot Selected", "Select a project and shot first.")
             return
+        from ui.dialogs.create_dcc_scene_dialog import CreateDCCSceneDialog
+
         plug = self._primary_dcc_plugin or self._resolve_smart_primary_plugin()
         dlg = CreateDCCSceneDialog(
             self,
@@ -1234,7 +1256,7 @@ class DCCLauncherWindow(QMainWindow):
 
         if sc:
             act_open = menu.addAction(f"Launch {sc['filename']}")
-            act_open.setFont(_BOLD_FONT)
+            act_open.setFont(_bold_font())
             act_open.triggered.connect(self._on_launch_selected_scene)
 
             act_vup = menu.addAction("Version Up (+v####)")
@@ -1290,6 +1312,8 @@ class DCCLauncherWindow(QMainWindow):
             open_path_in_os(self.project.vfx_root)
 
     def _on_open_dcc_settings(self) -> None:
+        from ui.dialogs.dcc_settings_dialog import DCCSettingsDialog
+
         dlg = DCCSettingsDialog(self, self.dcc_registry)
         if dlg.exec_() == QDialog.Accepted:
             self._rebuild_dcc_controls()
@@ -1297,6 +1321,8 @@ class DCCLauncherWindow(QMainWindow):
             self.statusBar().showMessage("Updated DCC settings.")
 
     def _on_open_app_settings(self) -> None:
+        from ui.dialogs.app_settings_dialog import AppSettingsDialog
+
         dlg = AppSettingsDialog(self, self.tool_registry)
         if dlg.exec_() == QDialog.Accepted:
             qss = get_active_stylesheet()

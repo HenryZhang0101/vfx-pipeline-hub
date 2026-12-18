@@ -3,7 +3,7 @@ Project Manager Window — Production, Shot & Media Management App.
 """
 
 import os
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from qtpy.QtCore import Qt, QTimer
 from qtpy.QtWidgets import (
@@ -31,12 +31,9 @@ from config import (
     open_path_in_os,
     set_auto_save_excel_enabled,
 )
-from core.io.excel import load_shots_from_excel, save_shots_to_excel
 from core.models import Project, Shot
 from core.storage import ProjectRepository
-from core.thumbnails import set_shot_thumbnail_from_image
 from core.timecode import format_shot_id
-from dccs import DCCRegistry
 from tools import ToolRegistry
 from ui.controllers import (
     build_qt_clip_info,
@@ -48,28 +45,25 @@ from ui.controllers import (
     sync_google_sheet_interactive,
     toggle_always_on_top,
 )
-from ui.dcc_launcher_window import DCCLauncherWindow
-from ui.dialogs import (
-    AppSettingsDialog,
-    MediaIngestDialog,
-    NewShotDialog,
-    ProjectInitDialog,
-    ProjectSettingsDialog,
-    RemoveShotsDialog,
-    ShotPropertiesDialog,
-    UpdateDialog,
-)
-from ui.dialogs.update_dialog import CheckUpdateWorker
 from ui.panels import MediaManagerPanel, ShotExplorerPanel
 from ui.theme import get_active_stylesheet, get_app_icon
 from ui.widgets import (
+    DropOverlayWidget,
     ExcelExportWorker,
     MediaScanWorker,
     ProjectSelectorBar,
     StatusKPIBar,
     ThumbnailService,
     clear_thumbnail_pixmap_cache,
+    extract_local_drop_paths,
+    has_local_drop_paths,
 )
+
+if TYPE_CHECKING:
+    from dccs import DCCRegistry
+    from ui.dcc_launcher_window import DCCLauncherWindow
+    from ui.dialogs.media_ingest_dialog import MediaIngestDialog
+    from ui.dialogs.update_dialog import CheckUpdateWorker
 
 
 class ProjectManagerWindow(QMainWindow):
@@ -77,13 +71,13 @@ class ProjectManagerWindow(QMainWindow):
 
     def __init__(self, initial_project_root: str = ""):
         super().__init__()
-        self.dcc_registry = DCCRegistry()
+        self._dcc_registry: Optional["DCCRegistry"] = None
         self.tool_registry = ToolRegistry()
         self.repo = ProjectRepository()
         self.project: Optional[Project] = None
         self.current_shot: Optional[Shot] = None
         self.selected_shots: List[Shot] = []
-        self._dcc_launcher_win: Optional[DCCLauncherWindow] = None
+        self._dcc_launcher_win: Optional["DCCLauncherWindow"] = None
         self.thumb_service = ThumbnailService(self)
         self.thumb_service.shot_thumbnail_ready.connect(self._on_shot_thumbnail_ready)
         self.thumb_service.media_thumbnail_ready.connect(self._on_media_thumbnail_ready)
@@ -97,7 +91,6 @@ class ProjectManagerWindow(QMainWindow):
 
         self._excel_worker = ExcelExportWorker(self)
         self._excel_worker.export_finished.connect(self._on_excel_export_finished)
-        self._excel_worker.start()
 
         self._autosave_timer = QTimer(self)
         self._autosave_timer.setSingleShot(True)
@@ -110,22 +103,32 @@ class ProjectManagerWindow(QMainWindow):
         self._selection_timer.setInterval(80)
         self._selection_timer.timeout.connect(self._dispatch_selected_media_scan)
 
-        self._update_check_worker: Optional[CheckUpdateWorker] = None
+        self._update_check_worker: Optional["CheckUpdateWorker"] = None
         self._latest_update_info = None
 
         self.setWindowTitle(f"Project Manager  (v{APP_VERSION})")
         self.setWindowIcon(get_app_icon())
         self.resize(1340, 820)
         self.setStyleSheet(get_active_stylesheet())
+        self.setAcceptDrops(True)
 
         self._build_menu_bar()
         self._build_ui()
+        self._drop_overlay = DropOverlayWidget(self)
 
         first_root = self.project_bar.populate(initial_project_root)
         if first_root:
             self.load_project(first_root)
 
         QTimer.singleShot(2000, self._start_background_update_check)
+
+    @property
+    def dcc_registry(self) -> "DCCRegistry":
+        if self._dcc_registry is None:
+            from dccs import DCCRegistry
+
+            self._dcc_registry = DCCRegistry()
+        return self._dcc_registry
 
     # =========================================================================
     # MENU BAR & UI CONSTRUCTION
@@ -163,6 +166,11 @@ class ProjectManagerWindow(QMainWindow):
         act_ref.setShortcut("F5")
         act_ref.triggered.connect(self.refresh_all)
         m_proj.addAction(act_ref)
+
+        act_ingest = QAction("Ingest Media...", self)
+        act_ingest.setShortcut("Ctrl+I")
+        act_ingest.triggered.connect(lambda: self._on_open_media_ingester(new_shot_mode=False))
+        m_proj.addAction(act_ingest)
 
         m_proj.addSeparator()
         act_proj_dir = QAction("Open Project Folder", self)
@@ -302,6 +310,7 @@ class ProjectManagerWindow(QMainWindow):
         self.shot_explorer.play_latest_in_djv_requested.connect(self._on_play_latest_from_shots)
         self.shot_explorer.generate_thumbnails_requested.connect(self._on_generate_selected_shot_thumbnails)
         self.shot_explorer.set_custom_thumbnail_requested.connect(self._on_set_custom_shot_thumbnail)
+        self.shot_explorer.files_dropped.connect(self._on_files_dropped_for_ingest)
         self.main_splitter.addWidget(self.shot_explorer)
 
         self.media_panel = MediaManagerPanel(self)
@@ -313,6 +322,7 @@ class ProjectManagerWindow(QMainWindow):
         self.media_panel.generate_media_thumbnails_requested.connect(self._on_generate_selected_media_thumbnails)
         self.media_panel.set_as_shot_thumbnail_requested.connect(self._on_set_media_as_shot_thumbnail)
         self.media_panel.media_metadata_changed.connect(self._schedule_json_autosave)
+        self.media_panel.files_dropped.connect(self._on_files_dropped_for_ingest)
         self.main_splitter.addWidget(self.media_panel)
 
         self.main_splitter.setStretchFactor(0, 4)
@@ -331,6 +341,8 @@ class ProjectManagerWindow(QMainWindow):
     # =========================================================================
 
     def _on_init_project(self):
+        from ui.dialogs.project_init_dialog import ProjectInitDialog
+
         default_root = self.project.vfx_root if self.project else ""
         dlg = ProjectInitDialog(self, default_root=default_root)
         if dlg.exec_() != QDialog.Accepted:
@@ -353,6 +365,8 @@ class ProjectManagerWindow(QMainWindow):
 
         self.repo.save(project)
         if dlg.create_excel and not os.path.exists(project.default_excel_path):
+            from core.io.excel import save_shots_to_excel
+
             save_shots_to_excel(
                 project.default_excel_path,
                 project.all_shots(),
@@ -361,7 +375,7 @@ class ProjectManagerWindow(QMainWindow):
                 default_fps=project.fps,
             )
 
-        self.project_bar.select_or_insert(dlg.root_dir)
+        self.project_bar.select_or_insert(dlg.root_dir, project_name=project.name)
         self.load_project(dlg.root_dir)
         self.statusBar().showMessage(f"Initialized '{project.name}' at {project.vfx_root}")
 
@@ -375,8 +389,8 @@ class ProjectManagerWindow(QMainWindow):
         vfx_root = self.repo.resolve_vfx_root(root_dir)
         self.project = self.repo.load(vfx_root)
         self.repo.initialize_structure(self.project)
-        register_recent_project(self.project.vfx_root)
-        self.project_bar.select_or_insert(self.project.vfx_root)
+        register_recent_project(self.project.vfx_root, project_name=self.project.name)
+        self.project_bar.select_or_insert(self.project.vfx_root, project_name=self.project.name)
         self.setWindowTitle(f"Project Manager — {self.project.name} ({self.project.vfx_root})")
         self.refresh_all()
 
@@ -389,6 +403,8 @@ class ProjectManagerWindow(QMainWindow):
 
         excel_path = self.project.default_excel_path
         if os.path.isfile(excel_path) and not self.project.all_shots():
+            from core.io.excel import load_shots_from_excel
+
             self.project.replace_shots(load_shots_from_excel(excel_path))
 
         for seq, shot in self.repo.discover_disk_shots(self.project):
@@ -458,6 +474,8 @@ class ProjectManagerWindow(QMainWindow):
     def _on_edit_shot_properties(self):
         if not self.project or not self.current_shot:
             return
+        from ui.dialogs.shot_properties_dialog import ShotPropertiesDialog
+
         dlg = ShotPropertiesDialog(self, self.project, self.current_shot)
         accepted = dlg.exec_() == QDialog.Accepted
         if accepted or getattr(dlg, "schema_modified", False) or getattr(dlg, "thumb_modified", False):
@@ -477,6 +495,8 @@ class ProjectManagerWindow(QMainWindow):
     def _on_create_new_shot(self):
         if not self.project:
             return
+        from ui.dialogs.new_shot_dialog import NewShotDialog
+
         shots = self.project.all_shots()
         existing_seqs = sorted({s.seq for s in shots if s.seq} | set(self.project.sequences.keys()))
         next_num = (len(shots) + 1) * 10
@@ -608,6 +628,8 @@ class ProjectManagerWindow(QMainWindow):
             return
         sid = self.current_shot.shot_id if self.current_shot else ""
         if self._dcc_launcher_win is None:
+            from ui.dcc_launcher_window import DCCLauncherWindow
+
             self._dcc_launcher_win = DCCLauncherWindow(
                 initial_project_root=self.project.root_dir,
                 initial_shot_id=sid,
@@ -624,6 +646,7 @@ class ProjectManagerWindow(QMainWindow):
         selected = self.shot_explorer.selected_shots()
         if not selected:
             return
+        from ui.dialogs.remove_shots_dialog import RemoveShotsDialog
 
         shot_ids = [s.shot_id for s in selected]
         dlg = RemoveShotsDialog(self, shot_ids)
@@ -734,18 +757,26 @@ class ProjectManagerWindow(QMainWindow):
                 self,
                 "No Shot Renders Found",
                 f"Selected shot(s) ({', '.join(missing_shots)}) have no plates or renders yet.\n\n"
-                "Open Send to Client anyway and browse external files?",
+                "Open Media Converter anyway and add external files?",
                 QMessageBox.Yes | QMessageBox.No,
             )
             if reply != QMessageBox.Yes:
                 return
 
-        open_send_to_client_dialog(self, self.project, slate_tool, clips, initial_mode=mode, repo=self.repo)
+        open_send_to_client_dialog(
+            self,
+            self.project,
+            slate_tool,
+            clips,
+            initial_mode=mode,
+            repo=self.repo,
+            on_completed=self._on_media_conversion_completed,
+        )
 
     def _open_qt_export_from_media(self, mode: str, selected_media: List[Any]):
         slate_tool = self.tool_registry.slate_delivery
         if not slate_tool:
-            QMessageBox.warning(self, "Module Disabled", "Slate & Delivery module is disabled in Settings.")
+            QMessageBox.warning(self, "Module Disabled", "Media Converter module is disabled in Settings.")
             return
 
         fallback_shot_id = self.current_shot.shot_id if self.current_shot else "SHOT_0010"
@@ -763,14 +794,85 @@ class ProjectManagerWindow(QMainWindow):
             QMessageBox.information(self, "Select Playable Media", "Select one or more render or plate versions.")
             return
 
-        open_send_to_client_dialog(self, self.project, slate_tool, clips, initial_mode=mode, repo=self.repo)
+        open_send_to_client_dialog(
+            self,
+            self.project,
+            slate_tool,
+            clips,
+            initial_mode=mode,
+            repo=self.repo,
+            on_completed=self._on_media_conversion_completed,
+        )
+
+    def _on_media_conversion_completed(self, shot_ids: List[str]):
+        if not self.project:
+            return
+        for sid in (shot_ids or []):
+            if sid:
+                self.repo.invalidate_media_cache(shot_id=sid, project=self.project)
+        clear_thumbnail_pixmap_cache()
+        if self.selected_shots:
+            self._dispatch_selected_media_scan()
+        self.statusBar().showMessage(
+            f"Converted media variations ready ({len(shot_ids or [])} shot(s) refreshed)."
+        )
 
     # =========================================================================
     # MEDIA INGESTION, SETTINGS & CLOUD SYNC
     # =========================================================================
 
-    def _on_open_media_ingester(self, new_shot_mode: bool = False, target_shot_id: str = ""):
+    def _find_reusable_ingest_dialog(self) -> Optional["MediaIngestDialog"]:
+        open_dialogs = list(getattr(self, "_open_tool_dialogs", []) or [])
+        if not open_dialogs:
+            return None
+        from ui.dialogs.media_ingest_dialog import MediaIngestDialog
+
+        for dlg in open_dialogs:
+            try:
+                if (
+                    isinstance(dlg, MediaIngestDialog)
+                    and dlg.isVisible()
+                    and dlg.widget.project is self.project
+                    and not dlg.widget.is_ingesting()
+                ):
+                    return dlg
+            except RuntimeError:
+                continue
+        return None
+
+    def _on_files_dropped_for_ingest(self, paths: List[str], fallback_shot_id: str = "") -> None:
+        if not paths:
+            return
         if not self.project:
+            self.statusBar().showMessage("Open or initialize a project before ingesting media.", 5000)
+            QMessageBox.information(self, "No Project Loaded", "Open or initialize a project before ingesting media.")
+            return
+        ingester = self.tool_registry.ingester
+        if not ingester:
+            QMessageBox.warning(self, "Module Disabled", "Media Ingester module is disabled in Settings.")
+            return
+
+        existing = self._find_reusable_ingest_dialog()
+        if existing is not None:
+            existing.add_source_paths(paths, fallback_shot_id=fallback_shot_id)
+            existing.raise_()
+            existing.activateWindow()
+            return
+
+        self._on_open_media_ingester(
+            new_shot_mode=False,
+            target_shot_id=fallback_shot_id,
+            initial_paths=paths,
+        )
+
+    def _on_open_media_ingester(
+        self,
+        new_shot_mode: bool = False,
+        target_shot_id: str = "",
+        initial_paths: Optional[List[str]] = None,
+    ):
+        if not self.project:
+            QMessageBox.information(self, "No Project Loaded", "Open or initialize a project first.")
             return
         ingester = self.tool_registry.ingester
         if not ingester:
@@ -778,11 +880,16 @@ class ProjectManagerWindow(QMainWindow):
             return
 
         shot_ids = [s.shot_id for s in self.project.all_shots()]
-        default_sid = (
-            target_shot_id
-            if target_shot_id and target_shot_id in shot_ids
-            else (self.current_shot.shot_id if self.current_shot else (shot_ids[0] if shot_ids else "R01_0010"))
-        )
+        if initial_paths is not None:
+            default_sid = target_shot_id if (target_shot_id and target_shot_id in shot_ids) else ""
+        else:
+            default_sid = (
+                target_shot_id
+                if target_shot_id and target_shot_id in shot_ids
+                else (self.current_shot.shot_id if self.current_shot else (shot_ids[0] if shot_ids else ""))
+            )
+
+        from ui.dialogs.media_ingest_dialog import MediaIngestDialog
 
         dlg = MediaIngestDialog(
             self,
@@ -792,10 +899,12 @@ class ProjectManagerWindow(QMainWindow):
             shot_ids,
             default_shot_id=default_sid,
             new_shot_mode=new_shot_mode,
+            initial_paths=initial_paths,
+            tool_registry=self.tool_registry,
         )
         dlg.setWindowModality(Qt.NonModal)
         dlg.setAttribute(Qt.WA_DeleteOnClose, True)
-        dlg.widget.ingest_completed.connect(self._on_media_ingest_completed)
+        dlg.widget.batch_ingest_completed.connect(self._on_batch_media_ingest_completed)
 
         open_dialogs = getattr(self, "_open_tool_dialogs", None)
         if open_dialogs is None:
@@ -808,25 +917,75 @@ class ProjectManagerWindow(QMainWindow):
         dlg.raise_()
         dlg.activateWindow()
 
-    def _on_media_ingest_completed(self, ing_sid: str, _target_dir: str = ""):
+    def _on_batch_media_ingest_completed(self, shot_ids: List[str]):
         if not self.project:
             return
-        if ing_sid:
-            self.repo.invalidate_media_cache(shot_id=ing_sid, project=self.project)
-            sh_obj = self.project.get_shot(ing_sid)
-            if sh_obj:
-                if not sh_obj.name:
-                    sh_obj.name = f"{ing_sid}_plate"
-                if sh_obj.status == "Pending":
-                    sh_obj.status = "WIP"
-                self.current_shot = sh_obj
+        clean_ids = [sid for sid in (shot_ids or []) if sid]
+        if clean_ids:
+            for ing_sid in clean_ids:
+                self.repo.invalidate_media_cache(shot_id=ing_sid, project=self.project)
+                sh_obj = self.project.get_shot(ing_sid)
+                if sh_obj:
+                    if not sh_obj.name:
+                        sh_obj.name = f"{ing_sid}_plate"
+                    if sh_obj.status == "Pending":
+                        sh_obj.status = "WIP"
+            last_obj = self.project.get_shot(clean_ids[-1])
+            if last_obj:
+                self.current_shot = last_obj
             self.save_shots_session(show_toast=False, write_excel=False)
         self.refresh_all()
+
+    def _on_media_ingest_completed(self, ing_sid: str, _target_dir: str = ""):
+        self._on_batch_media_ingest_completed([ing_sid] if ing_sid else [])
+
+    def dragEnterEvent(self, event) -> None:
+        if event.source() is not None:
+            event.ignore()
+            return
+        if has_local_drop_paths(event.mimeData()):
+            event.acceptProposedAction()
+            fb = self.current_shot.shot_id if (len(self.selected_shots) == 1 and self.current_shot) else ""
+            subtitle = (
+                f"Auto-detect Sequence & Shot (fallback target: {fb})"
+                if fb
+                else "Auto-detect Sequence, Shot, Identifier, Variation & Version"
+            )
+            self._drop_overlay.show_overlay("Drop Media to Ingest", subtitle)
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event) -> None:
+        if has_local_drop_paths(event.mimeData()):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragLeaveEvent(self, event) -> None:
+        self._drop_overlay.hide_overlay()
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event) -> None:
+        self._drop_overlay.hide_overlay()
+        paths = extract_local_drop_paths(event.mimeData())
+        if paths:
+            fb = self.current_shot.shot_id if (len(self.selected_shots) == 1 and self.current_shot) else ""
+            event.acceptProposedAction()
+            self._on_files_dropped_for_ingest(paths, fb)
+        else:
+            event.ignore()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if hasattr(self, "_drop_overlay") and self._drop_overlay.isVisible():
+            self._drop_overlay.setGeometry(self.rect())
 
     def _on_open_project_settings(self, initial_page: str = ""):
         if not self.project:
             QMessageBox.information(self, "No Project Loaded", "Open or initialize a project first.")
             return
+        from ui.dialogs.project_settings_dialog import ProjectSettingsDialog
+
         dlg = ProjectSettingsDialog(self, self.project, initial_page=initial_page)
         if dlg.exec_() == QDialog.Accepted:
             self.setWindowTitle(f"Project Manager — {self.project.name}")
@@ -836,6 +995,8 @@ class ProjectManagerWindow(QMainWindow):
             self.statusBar().showMessage("Updated project settings.")
 
     def _on_open_app_settings(self):
+        from ui.dialogs.app_settings_dialog import AppSettingsDialog
+
         dlg = AppSettingsDialog(self, self.tool_registry)
         if dlg.exec_() == QDialog.Accepted:
             qss = get_active_stylesheet()
@@ -965,6 +1126,8 @@ class ProjectManagerWindow(QMainWindow):
         )
         if not chosen:
             return
+        from core.thumbnails import set_shot_thumbnail_from_image
+
         out = set_shot_thumbnail_from_image(self.project, self.current_shot, chosen)
         if out:
             clear_thumbnail_pixmap_cache(out)
@@ -1009,6 +1172,8 @@ class ProjectManagerWindow(QMainWindow):
             return
         if self._update_check_worker and self._update_check_worker.isRunning():
             return
+        from ui.dialogs.update_dialog import CheckUpdateWorker
+
         self._update_check_worker = CheckUpdateWorker(self)
         self._update_check_worker.finished_info.connect(self._on_background_update_checked)
         self._update_check_worker.start()
@@ -1025,6 +1190,8 @@ class ProjectManagerWindow(QMainWindow):
             self.statusBar().showMessage(f"Update available: {ver_tag} (click 'Update {ver_tag}' to install)", 8000)
 
     def _on_check_for_updates(self) -> None:
+        from ui.dialogs.update_dialog import UpdateDialog
+
         cached = self._latest_update_info if (self._latest_update_info and self._latest_update_info.available) else None
         relaunch_args = [self.project.vfx_root] if (self.project and self.project.vfx_root) else []
         dlg = UpdateDialog(
